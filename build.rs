@@ -19,10 +19,13 @@ fn main() {
         if std::path::Path::new("assets/icon.ico").exists() {
             res.set_icon("assets/icon.ico");
         }
-        res.set_manifest(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        // Manifest version comes from the package version
+        // (CARGO_PKG_VERSION) + ".0" — never a hardcoded literal, so a
+        // version bump touches Cargo.toml only.
+        let pkg_version = env!("CARGO_PKG_VERSION");
+        let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.10.0" processorArchitecture="amd64" name="ChatJimmyTray" type="win32"/>
+  <assemblyIdentity version="__VERSION__.0" processorArchitecture="amd64" name="ChatJimmyTray" type="win32"/>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
@@ -34,8 +37,9 @@ fn main() {
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
     </windowsSettings>
   </application>
-</assembly>"#,
-        );
+</assembly>"#
+        .replace("__VERSION__", pkg_version);
+        res.set_manifest(&manifest);
         match res.compile() {
             Ok(()) => {
                 if target_env == "gnu" {

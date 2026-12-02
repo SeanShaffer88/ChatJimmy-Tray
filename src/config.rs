@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -108,17 +109,32 @@ pub fn clean_local_data(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Counter for unique atomic-write temp names (see `write_atomic`).
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 pub fn write_atomic(target: &Path, contents: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = target.with_extension("tmp");
+    // Unique temp file in the SAME directory (so the rename stays on
+    // one volume): the old fixed `.tmp` name could collide when two
+    // writers raced the same target.
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_file_name(format!("{file_name}.{}.{n}.tmp", std::process::id()));
     {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(contents)?;
         file.sync_all()?;
     }
-    fs::rename(&tmp, target)
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

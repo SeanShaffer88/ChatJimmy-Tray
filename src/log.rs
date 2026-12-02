@@ -57,10 +57,43 @@ pub fn is_fatal() -> bool {
     FATAL.load(Ordering::SeqCst)
 }
 
+/// Open a file with the OS default application via
+/// `ShellExecuteW("open", ...)`. THE shared helper for this (v0.2.0:
+/// the tray menu's Open Log / Open Config commands used to duplicate
+/// the call in the window code). Returns true when ShellExecuteW
+/// reports success (> 32). Callers must not hold the app state lock
+/// (ShellExecuteW can dispatch messages).
+#[cfg(windows)]
+pub fn open_with_default_app(path: &Path) -> bool {
+    let file_w: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+    let rc = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            op_w.as_ptr(),
+            file_w.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    (rc as usize) > 32
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)] // the Windows GUI path is the real caller
+pub fn open_with_default_app(_path: &Path) -> bool {
+    false
+}
+
 /// Open `run.log` in the user's default text editor (the `.log` file
-/// association) via `ShellExecuteW("open", ...)`. Fires at most once per
-/// process. Windows GUI only; a no-op elsewhere. Callers must not hold
-/// the app state lock (ShellExecuteW can dispatch messages).
+/// association). Fires at most once per process. Windows GUI only; a
+/// no-op elsewhere. Callers must not hold the app state lock
+/// (ShellExecuteW can dispatch messages).
 #[cfg(windows)]
 pub fn open_log_in_editor() {
     if OPENED_ONCE.swap(true, Ordering::SeqCst) {
@@ -74,22 +107,7 @@ pub fn open_log_in_editor() {
         "auto-opening run.log in default editor (fatal error): {}",
         path.display()
     ));
-    let file_w: Vec<u16> = path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let op_w: Vec<u16> = "open\0".encode_utf16().collect();
-    unsafe {
-        windows_sys::Win32::UI::Shell::ShellExecuteW(
-            std::ptr::null_mut(),
-            op_w.as_ptr(),
-            file_w.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            1, // SW_SHOWNORMAL
-        );
-    }
+    open_with_default_app(&path);
 }
 
 #[cfg(not(windows))]
@@ -290,7 +308,23 @@ pub fn redact(line: &str) -> String {
                     let val_start = j;
                     let mut val_end = val_start;
                     if let Some(q) = quote {
-                        while val_end < bytes.len() && bytes[val_end] != q {
+                        while val_end < bytes.len() {
+                            if bytes[val_end] == q {
+                                // A quote preceded by an ODD run of
+                                // backslashes is escaped (\" inside a
+                                // JSON string), not the terminator —
+                                // keep scanning, or the tail of the
+                                // secret leaks past the redaction.
+                                let mut backslashes = 0usize;
+                                let mut k = val_end;
+                                while k > val_start && bytes[k - 1] == b'\\' {
+                                    backslashes += 1;
+                                    k -= 1;
+                                }
+                                if backslashes.is_multiple_of(2) {
+                                    break;
+                                }
+                            }
                             val_end += 1;
                         }
                     } else {
@@ -435,6 +469,25 @@ mod tests {
         );
         assert_eq!(redact("secret: 'shh' end"), "secret: '***' end");
         assert_eq!(redact("cookie=abc; other=1"), "cookie=***; other=1");
+    }
+
+    #[test]
+    fn redacts_escaped_quotes_fully() {
+        // The \" inside the value must not end the scan: without the
+        // escape check, the tail `def` would leak unredacted.
+        assert_eq!(
+            redact("api_key=\"abc\\\"def\" tail"),
+            "api_key=\"***\" tail"
+        );
+        assert_eq!(redact("secret='it\\'s shh' end"), "secret='***' end");
+        // An EVEN backslash run means the quote really terminates.
+        assert_eq!(redact("token=\"abc\\\\\" tail"), "token=\"***\" tail");
+        // Key-value secret (JSON-style payload in a log line) with an
+        // escaped quote in the middle of the quoted value.
+        assert_eq!(
+            redact("cfg token: \"a\\\"b\" end"),
+            "cfg token: \"***\" end"
+        );
     }
 
     #[test]

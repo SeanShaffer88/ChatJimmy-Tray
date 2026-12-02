@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.2.0 — 2026-12-01
+
+A directed cleanup/architecture release: no new features; the keyboard
+workaround is removed, text layout becomes exact, request races are
+closed, file/log/build hardening lands, and `main.rs` is modularized.
+
+* **Removed the `WH_KEYBOARD_LL` hook workaround.** The low-level
+  keyboard hook, `WM_LLKEY`, the 60 ms `TIMER_LLFALLBACK` drain,
+  `pending_ll` / `recent_real_keys`, and `synthesize_ll_key` (with its
+  scan-code packing and `ToUnicodeEx` thread-state mutation) are gone.
+  Typing relies on the standard `WM_KEYDOWN` / `WM_SYSKEYDOWN` +
+  `WM_CHAR` path on the popup, which every show and every
+  `WM_LBUTTONDOWN` explicitly activates and focuses
+  (`SetForegroundWindow` + `SetFocus`, never with the state lock held).
+* **Focus-loss hide race guarded.** Opening the tray context menu or
+  an external editor (Open Log File / Open Config) no longer races the
+  120 ms focus-loss hide: new `suppress_focus_hide` / `menu_open`
+  state makes `WM_KILLFOCUS` and the `TIMER_HIDE_DEBOUNCE` fire skip
+  (and consume) a hide caused by our own menu/editor.
+* **`WM_DPICHANGED` handled.** The window applies the system-suggested
+  rect from `lparam` via `SetWindowPos` and drops the render target,
+  so moving the popup across monitors with different DPI scales
+  cleanly.
+* **Real DirectWrite text layout.** Bubble heights are measured with
+  `IDWriteFactory::CreateTextLayout` (vtable slot 18) +
+  `IDWriteTextLayout::GetMetrics` (slot 60, both re-counted from the
+  SDK headers) using the same formats paint draws with. The 260 px
+  bubble cap is gone, and `paint` and `WM_MOUSEWHEEL` share one
+  measuring path (`Renderer::content_height`), so scroll bounds are
+  exact. The chat region and the input text are clipped with
+  `PushAxisAlignedClip` / `PopAxisAlignedClip` (slots 45/46); long
+  input keeps its tail (and the caret) visible by shifting the draw
+  rect by the measured overflow. The seven solid-color brushes are
+  cached on the renderer — created with the render target, released
+  before it — instead of being created and released on every paint.
+* **Async request races closed.** `send_chat` reuses one shared
+  `ureq::Agent` (`OnceLock`) and no longer serializes a null
+  `attachment`. Every submit and every Clear Chat bumps a monotonic
+  `request_id`; `WM_CHAT_REPLY` / `WM_CHAT_ERROR` carry it in
+  `wparam` and stale deliveries are freed, logged
+  (`chat reply ignored (stale id)` / `chat error ignored (stale id)`),
+  and dropped — a late answer can no longer append to a cleared
+  conversation. The error payload is a typed `ChatErrorMsg` struct
+  instead of a separator-packed string, and when the user typed new
+  text while waiting, the failed draft is prepended to it instead of
+  being discarded.
+* **Hardening.** `write_atomic` uses a unique temp file per write
+  (`<name>.<pid>.<counter>.tmp`, same directory) instead of a fixed
+  `.tmp` name. The log redactor treats a quote preceded by an odd run
+  of backslashes as escaped, so escaped quotes inside JSON/key-value
+  secrets no longer truncate the redaction (unit-tested).
+  `ShellExecuteW("open", ...)` is consolidated into one shared helper
+  (`log::open_with_default_app`). `build.rs` formats the manifest
+  version from `CARGO_PKG_VERSION`; `scripts/build-release.ps1` reads
+  the version from `Cargo.toml`, passes `/DVERSION` to makensis, and
+  restores the caller's `$env:RUSTFLAGS` after building.
+* **Modularized `main.rs`.** Windowing/message loop moved to
+  `src/window.rs` (owns `AppState`), HKCU Run autostart to
+  `src/autostart.rs`, and CLI parsing/dispatch to `src/cli.rs`;
+  `main.rs` is now entry + module wiring. All CLI flags
+  (`--headless`, `--set-autostart`, `--set-start-minimized`,
+  `--clean`, `--help`), single-instance behavior, lock discipline,
+  and the redacting `data/run.log` logger are unchanged.
+
 ## 0.1.10 — 2026-12-01
 
 * **Fixed: busy cursor over the whole popup (field report on v0.1.9).** The mouse cursor showed the busy (app-starting) cursor over every part of the window. Root cause: the window class was registered with `hCursor: null_mut()` and the app has no `WM_SETCURSOR` handler, so the busy cursor Windows shows while an app launches was never replaced over this window. **Fix:** the class is now registered with the standard arrow cursor — `hCursor: LoadCursorW(null_mut(), IDC_ARROW)` — a one-line change; no other behavior changes.

@@ -35,8 +35,14 @@
 //! ID2D1HwndRenderTarget adds 57 = CheckWindowState, 58 = Resize,
 //! 59 = GetHwnd.
 //! ID2D1Factory 14 = CreateHwndRenderTarget.
-//! IDWriteFactory 15 = CreateTextFormat.
+//! IDWriteFactory 15 = CreateTextFormat, 18 = CreateTextLayout.
 //! IDWriteTextFormat 3 = SetTextAlignment.
+//! IDWriteTextLayout 60 = GetMetrics.
+//! (CreateTextLayout / GetMetrics re-counted from `dwrite.h` for
+//! v0.2.0: the factory vtbl is flattened there — CreateTextFormat at
+//! 15 confirms the count — and the layout vtbl flattens
+//! IUnknown + IDWriteTextFormat (28 slots) before its own methods,
+//! putting GetMetrics at 60.)
 //!
 //! The trap both earlier maps missed: PushAxisAlignedClip (45) and
 //! PopAxisAlignedClip (46) sit between RestoreDrawingState and Clear.
@@ -48,9 +54,11 @@
 //! above (DrawText 27, Clear 47, BeginDraw 48, EndDraw 49).
 //!
 //! Resize is done by recreating the render target, so no
-//! ID2D1HwndRenderTarget-specific slot is needed. Clipping is done
-//! by skipping bubbles outside the chat area, so no clip slot is
-//! needed either.
+//! ID2D1HwndRenderTarget-specific slot is needed. Since v0.2.0 the
+//! chat history and the input text are also clipped with
+//! PushAxisAlignedClip / PopAxisAlignedClip (45 / 46), and bubble
+//! heights come from real DirectWrite measurement (CreateTextLayout +
+//! GetMetrics) instead of a character-count estimate.
 
 use crate::client::ChatMessage;
 use std::ffi::c_void;
@@ -147,6 +155,23 @@ struct HwndRenderTargetProps {
     present_options: u32,
 }
 
+/// DWRITE_TEXT_METRICS (dwrite.h): seven FLOATs then two UINT32s.
+/// Only `width`/`height` are read; the rest are ABI ballast.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)]
+struct TextMetrics {
+    left: f32,
+    top: f32,
+    width: f32,
+    width_including_trailing_whitespace: f32,
+    height: f32,
+    layout_width: f32,
+    layout_height: f32,
+    max_bidi_reordering_depth: u32,
+    line_count: u32,
+}
+
 const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 const D2D1_ALPHA_MODE_IGNORE: u32 = 0;
 
@@ -201,10 +226,11 @@ pub struct UiFeedback {
     pub caret_on: bool,
 }
 
-/// Estimated total height (px) of the rendered chat history: each
-/// message costs its bubble height plus the 10 px gap. Pure — used by
-/// `paint` for the scroll-to-bottom sentinel and by the WM_MOUSEWHEEL
-/// handler to convert the sentinel into an effective scroll offset.
+/// FALLBACK total height (px) of the rendered chat history, from the
+/// old character-count estimate. Since v0.2.0 the real heights come
+/// from DirectWrite measurement (`Renderer::content_height`); this
+/// pure estimate remains ONLY for the rare WM_MOUSEWHEEL event that
+/// arrives before the renderer exists.
 pub fn estimate_content_height(messages: &[ChatMessage]) -> f32 {
     let mut total = 0.0f32;
     for msg in messages {
@@ -273,6 +299,17 @@ pub struct Renderer {
     fmt_body_right: *mut c_void,
     fmt_btn: *mut c_void,
     fmt_small: *mut c_void,
+    // v0.2.0: the seven solid-color brushes are cached on the
+    // renderer — created once with the render target, released
+    // (before it) when the target is destroyed/recreated. Before,
+    // every WM_PAINT created and released all seven from scratch.
+    brush_bubble: *mut c_void,
+    brush_crimson: *mut c_void,
+    brush_crimson_hot: *mut c_void,
+    brush_border: *mut c_void,
+    brush_text: *mut c_void,
+    brush_muted: *mut c_void,
+    brush_divider: *mut c_void,
     /// Set once the first successful EndDraw has been logged, so the
     /// log proves frames present without logging every frame.
     paint_logged: bool,
@@ -327,10 +364,126 @@ impl Renderer {
             fmt_body_right,
             fmt_btn,
             fmt_small,
+            brush_bubble: null_mut(),
+            brush_crimson: null_mut(),
+            brush_crimson_hot: null_mut(),
+            brush_border: null_mut(),
+            brush_text: null_mut(),
+            brush_muted: null_mut(),
+            brush_divider: null_mut(),
             paint_logged: false,
         };
         renderer.ensure_render_target(hwnd)?;
         Ok(renderer)
+    }
+
+    /// Create the cached brushes against the current render target.
+    fn create_brushes(&mut self) {
+        let rt = self.render_target;
+        if rt.is_null() {
+            return;
+        }
+        unsafe {
+            self.brush_bubble = make_brush(rt, rgba(0x23, 0x25, 0x2B, 1.0));
+            self.brush_crimson = make_brush(rt, rgba(0xD9, 0x38, 0x48, 1.0));
+            self.brush_crimson_hot = make_brush(rt, rgba(0xE8, 0x4A, 0x5C, 1.0));
+            self.brush_border = make_brush(rt, rgba(0x9E, 0x26, 0x34, 1.0));
+            self.brush_text = make_brush(rt, rgba(0xEA, 0xEC, 0xEF, 1.0));
+            self.brush_muted = make_brush(rt, rgba(0x9A, 0xA0, 0xA8, 1.0));
+            self.brush_divider = make_brush(rt, rgba(0x32, 0x35, 0x3D, 1.0));
+        }
+    }
+
+    /// Release the cached brushes. MUST run before the render target
+    /// they were created from is released.
+    fn release_brushes(&mut self) {
+        unsafe {
+            release(self.brush_bubble);
+            release(self.brush_crimson);
+            release(self.brush_crimson_hot);
+            release(self.brush_border);
+            release(self.brush_text);
+            release(self.brush_muted);
+            release(self.brush_divider);
+        }
+        self.brush_bubble = null_mut();
+        self.brush_crimson = null_mut();
+        self.brush_crimson_hot = null_mut();
+        self.brush_border = null_mut();
+        self.brush_text = null_mut();
+        self.brush_muted = null_mut();
+        self.brush_divider = null_mut();
+    }
+
+    /// Drop the render target (and its brushes first); the next paint
+    /// recreates both at the then-current size/DPI.
+    fn drop_render_target(&mut self) {
+        self.release_brushes();
+        if !self.render_target.is_null() {
+            unsafe { release(self.render_target) };
+            self.render_target = null_mut();
+        }
+    }
+
+    /// Exact wrapped height of `text` in `fmt` at `max_width`, via a
+    /// throwaway IDWriteTextLayout (CreateTextLayout slot 18,
+    /// GetMetrics slot 60). Falls back to one body line (20 px) if
+    /// layout creation fails.
+    fn measure_text_height(&self, text: &str, fmt: *mut c_void, max_width: f32) -> f32 {
+        unsafe {
+            let layout = create_text_layout(self.dwrite_factory, text, fmt, max_width, 100_000.0);
+            if layout.is_null() {
+                return 20.0;
+            }
+            let h = text_layout_metrics(layout)
+                .map(|m| m.height)
+                .unwrap_or(20.0);
+            release(layout);
+            h
+        }
+    }
+
+    /// Exact single-line width of `text` in `fmt` (measured with a
+    /// huge layout width so nothing wraps). Used to keep the tail of
+    /// long input strings visible in the input box.
+    fn measure_text_width(&self, text: &str, fmt: *mut c_void) -> f32 {
+        unsafe {
+            let layout = create_text_layout(self.dwrite_factory, text, fmt, 1_000_000.0, 100_000.0);
+            if layout.is_null() {
+                return 0.0;
+            }
+            let w = text_layout_metrics(layout).map(|m| m.width).unwrap_or(0.0);
+            release(layout);
+            w
+        }
+    }
+
+    /// Exact bubble height for one message: measured wrapped text
+    /// height at the bubble's inner width (bubble_w - 24) plus the
+    /// 8+8 inner vertical padding, with the 38 px single-line
+    /// minimum. v0.2.0: NO 260 px cap — long replies get their real
+    /// height (the old estimate silently clipped them).
+    pub fn bubble_height(&self, msg: &ChatMessage, bubble_w: f32) -> f32 {
+        let fmt = if msg.role == "user" {
+            self.fmt_body_right
+        } else {
+            self.fmt_body
+        };
+        let text_w = (bubble_w - 24.0).max(1.0);
+        (self.measure_text_height(&msg.content, fmt, text_w) + 16.0).max(38.0)
+    }
+
+    /// Exact total height (px) of the chat history at a given chat
+    /// area width: sum of measured bubble heights plus the 10 px
+    /// gaps. THE shared measuring path — `paint` and the
+    /// WM_MOUSEWHEEL handler both use it, so scroll bounds cannot
+    /// drift from rendered heights.
+    pub fn content_height(&self, messages: &[ChatMessage], chat_width: f32) -> f32 {
+        let bubble_w = chat_width * 0.84;
+        messages
+            .iter()
+            .map(|m| self.bubble_height(m, bubble_w) + 10.0)
+            .sum()
     }
 
     fn ensure_render_target(&mut self, hwnd: HWND) -> Result<(), String> {
@@ -376,6 +529,7 @@ impl Renderer {
             return Err(e);
         }
         self.render_target = rt;
+        self.create_brushes();
         crate::log::info(&format!("render target created ({w}x{h})"));
         Ok(())
     }
@@ -383,10 +537,7 @@ impl Renderer {
     /// Recreate-on-resize: avoids relying on the HwndRenderTarget
     /// Resize vtable slot; the next paint rebuilds at the new size.
     pub fn resize(&mut self, _width: u32, _height: u32) {
-        if !self.render_target.is_null() {
-            unsafe { release(self.render_target) };
-            self.render_target = null_mut();
-        }
+        self.drop_render_target();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -414,25 +565,21 @@ impl Renderer {
         let rt = self.render_target;
 
         let bg_charcoal = rgba(0x18, 0x19, 0x1C, 1.0);
-        let bubble_bg = rgba(0x23, 0x25, 0x2B, 1.0);
-        let crimson = rgba(0xD9, 0x38, 0x48, 1.0);
+
+        // v0.2.0: brushes are cached on the renderer (created with
+        // the render target) — no per-paint creation/release.
+        let brush_bubble = self.brush_bubble;
+        let brush_crimson = self.brush_crimson;
         // v0.1.7: brighter crimson for Send hover/pressed feedback.
-        let crimson_hot = rgba(0xE8, 0x4A, 0x5C, 1.0);
-        let crimson_border = rgba(0x9E, 0x26, 0x34, 1.0);
-        let text_bright = rgba(0xEA, 0xEC, 0xEF, 1.0);
-        let text_muted = rgba(0x9A, 0xA0, 0xA8, 1.0);
-        let divider_col = rgba(0x32, 0x35, 0x3D, 1.0);
+        let brush_crimson_hot = self.brush_crimson_hot;
+        let brush_border = self.brush_border;
+        let brush_text = self.brush_text;
+        let brush_muted = self.brush_muted;
+        let brush_divider = self.brush_divider;
 
         unsafe {
             begin_draw(rt);
             clear(rt, &bg_charcoal);
-            let brush_bubble = make_brush(rt, bubble_bg);
-            let brush_crimson = make_brush(rt, crimson);
-            let brush_crimson_hot = make_brush(rt, crimson_hot);
-            let brush_border = make_brush(rt, crimson_border);
-            let brush_text = make_brush(rt, text_bright);
-            let brush_muted = make_brush(rt, text_muted);
-            let brush_divider = make_brush(rt, divider_col);
 
             // Header
             let title_rect = RectF {
@@ -467,7 +614,12 @@ impl Renderer {
                 brush_divider,
             );
 
-            // Chat history (manual clip: skip bubbles fully outside)
+            // Chat history. v0.2.0: heights are MEASURED with
+            // DirectWrite (Renderer::bubble_height — the same path
+            // the wheel handler's scroll math uses), and the whole
+            // region is clipped to chat_area so partially visible
+            // bubbles never bleed into the header or footer. The
+            // manual skip test below stays as a cheap pre-check.
             //
             // v0.1.9: the scroll-to-bottom sentinel (>= 1e5) anchors to
             // the bottom ONLY when the content overflows the view.
@@ -475,9 +627,11 @@ impl Renderer {
             // re-anchored on overflow, so any conversation that fit the
             // view painted every bubble ~1e6 px above the clip test and
             // the chat area looked blank from the first send onward.
+            let chat_w = boxes.chat_area.right - boxes.chat_area.left;
+            let bubble_w = chat_w * 0.84;
             let mut y = boxes.chat_area.top + 6.0;
             if scroll_offset >= 1e5 {
-                let total = estimate_content_height(messages);
+                let total = self.content_height(messages, chat_w);
                 let view_h = boxes.chat_area.bottom - boxes.chat_area.top - 12.0;
                 if total > view_h {
                     y = boxes.chat_area.bottom - 6.0 - total;
@@ -485,11 +639,10 @@ impl Renderer {
             } else {
                 y -= scroll_offset;
             }
+            push_clip(rt, &boxes.chat_area);
             for msg in messages {
                 let is_user = msg.role == "user";
-                let lines = ((msg.content.len() as f32) / 36.0).ceil().max(1.0);
-                let bubble_h = (lines * 20.0 + 18.0).clamp(38.0, 260.0);
-                let bubble_w = (boxes.chat_area.right - boxes.chat_area.left) * 0.84;
+                let bubble_h = self.bubble_height(msg, bubble_w);
                 let rect = if is_user {
                     RectF {
                         left: boxes.chat_area.right - bubble_w,
@@ -552,6 +705,7 @@ impl Renderer {
                 };
                 draw_text(rt, err, self.fmt_small, &err_rect, brush_crimson);
             }
+            pop_clip(rt);
 
             // Footer divider
             let footer_y = height - 56.0;
@@ -633,7 +787,26 @@ impl Renderer {
                 } else {
                     input_text.to_string()
                 };
-                draw_text(rt, &display, self.fmt_btn, &input_inner, brush_text);
+                // v0.2.0: keep the TAIL of long input visible. Measure
+                // the exact string width; when it overflows the inner
+                // box, shift the draw rect left by the overflow so the
+                // end of the string (and the caret, which is part of
+                // `display`) stays in view, and clip to input_inner so
+                // the shifted head never paints outside the box. The
+                // draw rect keeps the full text width so DrawText does
+                // not wrap at the box edge.
+                let inner_w = input_inner.right - input_inner.left;
+                let text_w = self.measure_text_width(&display, self.fmt_btn);
+                let shift = (text_w - inner_w).max(0.0);
+                let draw_rect = RectF {
+                    left: input_inner.left - shift,
+                    top: input_inner.top,
+                    right: input_inner.left - shift + inner_w.max(text_w),
+                    bottom: input_inner.bottom,
+                };
+                push_clip(rt, &input_inner);
+                draw_text(rt, &display, self.fmt_btn, &draw_rect, brush_text);
+                pop_clip(rt);
             }
 
             // Send button
@@ -666,19 +839,12 @@ impl Renderer {
                 brush_text,
             );
 
-            release(brush_bubble);
-            release(brush_crimson);
-            release(brush_crimson_hot);
-            release(brush_border);
-            release(brush_text);
-            release(brush_muted);
-            release(brush_divider);
-
             let hr = end_draw(rt);
             if hr < 0 {
                 crate::log::error(&format!("EndDraw failed: 0x{hr:08X}"));
-                release(self.render_target);
-                self.render_target = null_mut();
+                // Brushes are released before the target they belong
+                // to (drop_render_target handles the order).
+                self.drop_render_target();
             } else if !self.paint_logged {
                 self.paint_logged = true;
                 crate::log::info(&format!("first paint presented ok (EndDraw hr=0x{hr:08X})"));
@@ -690,13 +856,15 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        // Brushes belong to the render target: release them first.
+        self.release_brushes();
         unsafe {
+            release(self.render_target);
             release(self.fmt_title);
             release(self.fmt_body);
             release(self.fmt_body_right);
             release(self.fmt_btn);
             release(self.fmt_small);
-            release(self.render_target);
             release(self.dwrite_factory);
             release(self.d2d_factory);
         }
@@ -810,6 +978,68 @@ unsafe fn draw_rounded(rt: *mut c_void, rrect: &RoundedRect, brush: *mut c_void)
         *mut c_void,
     ) = slot(rt, 18);
     f(rt, rrect, brush, 1.0, null_mut());
+}
+
+/// IDWriteFactory::CreateTextLayout (slot 18, verified against
+/// dwrite.h). Returns null on failure.
+unsafe fn create_text_layout(
+    factory: *mut c_void,
+    text: &str,
+    fmt: *mut c_void,
+    max_width: f32,
+    max_height: f32,
+) -> *mut c_void {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut layout: *mut c_void = null_mut();
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *const u16,
+        u32,
+        *mut c_void,
+        f32,
+        f32,
+        *mut *mut c_void,
+    ) -> i32 = slot(factory, 18);
+    let hr = f(
+        factory,
+        wide.as_ptr(),
+        wide.len() as u32,
+        fmt,
+        max_width,
+        max_height,
+        &mut layout,
+    );
+    if hr < 0 {
+        null_mut()
+    } else {
+        layout
+    }
+}
+
+/// IDWriteTextLayout::GetMetrics (slot 60, verified against
+/// dwrite.h — the layout vtbl flattens IUnknown + IDWriteTextFormat
+/// before its own methods).
+unsafe fn text_layout_metrics(layout: *mut c_void) -> Option<TextMetrics> {
+    let mut metrics = TextMetrics::default();
+    let f: unsafe extern "system" fn(*mut c_void, *mut TextMetrics) -> i32 = slot(layout, 60);
+    if f(layout, &mut metrics) < 0 {
+        None
+    } else {
+        Some(metrics)
+    }
+}
+
+/// ID2D1RenderTarget::PushAxisAlignedClip (slot 45) with
+/// D2D1_ANTIALIAS_MODE_PER_PRIMITIVE (0).
+unsafe fn push_clip(rt: *mut c_void, rect: &RectF) {
+    let f: unsafe extern "system" fn(*mut c_void, *const RectF, u32) = slot(rt, 45);
+    f(rt, rect, 0);
+}
+
+/// ID2D1RenderTarget::PopAxisAlignedClip (slot 46).
+unsafe fn pop_clip(rt: *mut c_void) {
+    let f: unsafe extern "system" fn(*mut c_void) = slot(rt, 46);
+    f(rt);
 }
 
 unsafe fn draw_text(

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -20,7 +21,23 @@ struct ChatOptions {
 struct ChatRequest<'a> {
     messages: &'a [ChatMessage],
     chat_options: ChatOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
     attachment: Option<()>,
+}
+
+/// Shared HTTP agent (v0.2.0): built once — connection/TLS pooling is
+/// reused across sends instead of paying a fresh Agent (and TLS pool)
+/// per request.
+static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+fn agent() -> &'static ureq::Agent {
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(45))
+            .timeout_write(Duration::from_secs(15))
+            .build()
+    })
 }
 
 pub fn strip_stats_block(raw: &str) -> String {
@@ -101,13 +118,7 @@ pub fn send_chat(
         attachment: None,
     };
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(45))
-        .timeout_write(Duration::from_secs(15))
-        .build();
-
-    let resp = agent
+    let resp = agent()
         .post(endpoint)
         .set("Content-Type", "application/json")
         .set(

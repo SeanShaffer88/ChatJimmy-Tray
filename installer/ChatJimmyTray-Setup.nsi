@@ -9,7 +9,7 @@ SetCompressor /SOLID lzma
 !include "nsDialogs.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.1.10"
+  !define VERSION "0.2.0"
 !endif
 
 ; App icon for the installer AND uninstaller executables themselves.
@@ -39,7 +39,7 @@ RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
 
-VIProductVersion "0.1.10.0"
+VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "ChatJimmy Tray"
 VIAddVersionKey "FileDescription" "ChatJimmy Tray Setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
