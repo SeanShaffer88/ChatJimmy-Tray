@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4 — 2026-12-01
+
+* **Fixed: crash at first frame (field report on v0.1.3).** The `ID2D1RenderTarget` vtable map was re-counted directly from the SDK header (`d2d1.h`, `ID2D1RenderTargetVtbl`): both earlier maps missed `PushAxisAlignedClip` (45) and `PopAxisAlignedClip` (46) between `RestoreDrawingState` and `Clear`, shifting everything after them by one. Corrected slots: DrawText 28 → 27, Clear 46 → 47, BeginDraw 47 → 48, EndDraw 48 → 49. (v0.1.1 was black because its EndDraw slot was really Clear; v0.1.3 crashed because its DrawText slot was really DrawTextLayout.) The full verified map is now written out in the `src/renderer.rs` header comment.
+
 ## 0.1.3 — 2026-12-01
 
 * **Session logger: `data\run.log`, with redaction.** The diagnostic log (introduced in v0.1.1 as `chatjimmy.log`) is now the session log `data\run.log` — same timestamped actions/errors, 512 KB rotation (to `run.log.old`), and the tray `Open Log File` item, `--help`, and docs point at the new name; an old `chatjimmy.log` is left untouched. Every line now passes through a hand-rolled redactor in the write path (no new dependencies): values of sensitive keys (`password`, `token`, `api_key`, `secret`, `authorization`, `cookie`, `session`, and similar) in `key=value` / `key: value` pairs and URL query parameters, plus `Bearer` / `Basic` credentials anywhere in a line, are replaced with `***`. Chat content is still never logged (lengths only); redaction is defence-in-depth.

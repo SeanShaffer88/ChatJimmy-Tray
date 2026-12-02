@@ -7,17 +7,45 @@
 //! of interfaces needed here are called by vtable index against the
 //! SDK headers (d2d1.h / dwrite.h), with all pointers as *mut c_void.
 //!
-//! Vtable indices used (IUnknown: 0 QueryInterface, 1 AddRef, 2 Release):
-//! ID2D1Factory 14 = CreateHwndRenderTarget.
-//! ID2D1RenderTarget 8 = CreateSolidColorBrush, 15 = DrawLine,
+//! Vtable indices — counted directly from the SDK headers
+//! (mingw-w64 `d2d1.h`, `typedef struct ID2D1RenderTargetVtbl`, and
+//! `dwrite.h`). IUnknown is always 0 = QueryInterface, 1 = AddRef,
+//! 2 = Release; ID2D1Resource adds 3 = GetFactory.
+//!
+//! ID2D1RenderTarget: 4 = CreateBitmap, 5 = CreateBitmapFromWicBitmap,
+//! 6 = CreateSharedBitmap, 7 = CreateBitmapBrush,
+//! 8 = CreateSolidColorBrush, 9 = CreateGradientStopCollection,
+//! 10 = CreateLinearGradientBrush, 11 = CreateRadialGradientBrush,
+//! 12 = CreateCompatibleRenderTarget, 13 = CreateLayer, 14 = CreateMesh,
+//! 15 = DrawLine, 16 = DrawRectangle, 17 = FillRectangle,
 //! 18 = DrawRoundedRectangle, 19 = FillRoundedRectangle,
-//! 27 = DrawBitmap, 28 = DrawText, 29 = DrawTextLayout,
-//! 46 = Clear, 47 = BeginDraw, 48 = EndDraw, 52 = GetSize.
-//! (v0.1.1 shipped 27/45/46/47 for DrawText/Clear/BeginDraw/EndDraw —
-//! off by one, so no frame was ever presented and the popup painted
-//! solid black; corrected in v0.1.2 against the map above.)
+//! 20 = DrawEllipse, 21 = FillEllipse, 22 = DrawGeometry,
+//! 23 = FillGeometry, 24 = FillMesh, 25 = FillOpacityMask,
+//! 26 = DrawBitmap, 27 = DrawText, 28 = DrawTextLayout,
+//! 29 = DrawGlyphRun, 30 = SetTransform, 31 = GetTransform,
+//! 32 = SetAntialiasMode, 33 = GetAntialiasMode,
+//! 34 = SetTextAntialiasMode, 35 = GetTextAntialiasMode,
+//! 36 = SetTextRenderingParams, 37 = GetTextRenderingParams,
+//! 38 = SetTags, 39 = GetTags, 40 = PushLayer, 41 = PopLayer, 42 = Flush,
+//! 43 = SaveDrawingState, 44 = RestoreDrawingState,
+//! 45 = PushAxisAlignedClip, 46 = PopAxisAlignedClip, 47 = Clear,
+//! 48 = BeginDraw, 49 = EndDraw, 50 = GetPixelFormat, 51 = SetDpi,
+//! 52 = GetDpi, 53 = GetSize, 54 = GetPixelSize,
+//! 55 = GetMaximumBitmapSize, 56 = IsSupported.
+//! ID2D1HwndRenderTarget adds 57 = CheckWindowState, 58 = Resize,
+//! 59 = GetHwnd.
+//! ID2D1Factory 14 = CreateHwndRenderTarget.
 //! IDWriteFactory 15 = CreateTextFormat.
 //! IDWriteTextFormat 3 = SetTextAlignment.
+//!
+//! The trap both earlier maps missed: PushAxisAlignedClip (45) and
+//! PopAxisAlignedClip (46) sit between RestoreDrawingState and Clear.
+//! v0.1.1 used Clear 45 / BeginDraw 46 / EndDraw 47 — EndDraw was really
+//! Clear, so the popup painted solid black. v0.1.2/v0.1.3 "corrected" to
+//! DrawText 28 / Clear 46 / BeginDraw 47 / EndDraw 48 — DrawText was
+//! really DrawTextLayout fed a string pointer, so v0.1.3 crashed with an
+//! access violation at the first frame. Fixed in v0.1.4 with the map
+//! above (DrawText 27, Clear 47, BeginDraw 48, EndDraw 49).
 //!
 //! Resize is done by recreating the render target, so no
 //! ID2D1HwndRenderTarget-specific slot is needed. Clipping is done
@@ -659,17 +687,17 @@ unsafe fn make_brush(rt: *mut c_void, color: ColorF) -> *mut c_void {
 }
 
 unsafe fn begin_draw(rt: *mut c_void) {
-    let f: unsafe extern "system" fn(*mut c_void) = slot(rt, 47);
+    let f: unsafe extern "system" fn(*mut c_void) = slot(rt, 48);
     f(rt);
 }
 
 unsafe fn end_draw(rt: *mut c_void) -> i32 {
-    let f: unsafe extern "system" fn(*mut c_void, *mut u64, *mut u64) -> i32 = slot(rt, 48);
+    let f: unsafe extern "system" fn(*mut c_void, *mut u64, *mut u64) -> i32 = slot(rt, 49);
     f(rt, null_mut(), null_mut())
 }
 
 unsafe fn clear(rt: *mut c_void, color: &ColorF) {
-    let f: unsafe extern "system" fn(*mut c_void, *const ColorF) = slot(rt, 46);
+    let f: unsafe extern "system" fn(*mut c_void, *const ColorF) = slot(rt, 47);
     f(rt, color);
 }
 
@@ -724,6 +752,6 @@ unsafe fn draw_text(
         *mut c_void,
         u32,
         u32,
-    ) = slot(rt, 28);
+    ) = slot(rt, 27);
     f(rt, wide.as_ptr(), wide.len() as u32, fmt, rect, brush, 0, 0);
 }
