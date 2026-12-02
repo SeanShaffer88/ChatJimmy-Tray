@@ -13,7 +13,7 @@ A small, fast Windows system-tray chat client for `https://chatjimmy.ai/`. Click
 1. Install Rust (`rustup target add x86_64-pc-windows-msvc`) and Visual Studio Build Tools (MSVC).
 2. Run `cargo check` and `cargo test`, or run `.\scripts\build-release.ps1` for a release build and portable zip + `SHA256SUMS.txt`.
 
-The release script targets `x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static"` and packages `ChatJimmyTray-v0.1.0-x64-Portable.zip` (exe only) plus `SHA256SUMS.txt` into `dist\`.
+The release script targets `x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static"` and packages `ChatJimmyTray-v0.1.0-x64-Setup.exe` (per-user NSIS installer built from `installer\ChatJimmyTray-Setup.nsi`; its uninstaller preserves the `data\` folder) and `ChatJimmyTray-v0.1.0-x64-Portable.zip` (exe only), plus `SHA256SUMS.txt` covering both, into `dist\`.
 
 ## Shortcuts & Tray
 
