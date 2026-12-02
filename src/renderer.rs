@@ -185,6 +185,22 @@ pub struct UiHitBoxes {
     pub chat_area: RectF,
 }
 
+/// v0.1.7 pointer-feedback hover targets (stored in AppState as u8).
+pub const HOVER_NONE: u8 = 0;
+pub const HOVER_COLLAPSE: u8 = 1;
+pub const HOVER_INPUT: u8 = 2;
+pub const HOVER_SEND: u8 = 3;
+
+/// v0.1.7 pointer/caret feedback passed into `paint`: which element
+/// the pointer hovers, whether Send is visually pressed, and the
+/// caret blink phase.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UiFeedback {
+    pub hover: u8,
+    pub pressed_send: bool,
+    pub caret_on: bool,
+}
+
 pub fn compute_hitboxes(width: f32, height: f32) -> UiHitBoxes {
     let pad = 12.0;
     let header_h = 40.0;
@@ -370,6 +386,7 @@ impl Renderer {
         status_msg: Option<&str>,
         scroll_offset: f32,
         input_focused: bool,
+        feedback: UiFeedback,
     ) {
         if let Err(e) = self.ensure_render_target(hwnd) {
             crate::log::error(&format!("paint skipped, no render target: {e}"));
@@ -386,6 +403,8 @@ impl Renderer {
         let bg_charcoal = rgba(0x18, 0x19, 0x1C, 1.0);
         let bubble_bg = rgba(0x23, 0x25, 0x2B, 1.0);
         let crimson = rgba(0xD9, 0x38, 0x48, 1.0);
+        // v0.1.7: brighter crimson for Send hover/pressed feedback.
+        let crimson_hot = rgba(0xE8, 0x4A, 0x5C, 1.0);
         let crimson_border = rgba(0x9E, 0x26, 0x34, 1.0);
         let text_bright = rgba(0xEA, 0xEC, 0xEF, 1.0);
         let text_muted = rgba(0x9A, 0xA0, 0xA8, 1.0);
@@ -396,6 +415,7 @@ impl Renderer {
             clear(rt, &bg_charcoal);
             let brush_bubble = make_brush(rt, bubble_bg);
             let brush_crimson = make_brush(rt, crimson);
+            let brush_crimson_hot = make_brush(rt, crimson_hot);
             let brush_border = make_brush(rt, crimson_border);
             let brush_text = make_brush(rt, text_bright);
             let brush_muted = make_brush(rt, text_muted);
@@ -420,7 +440,12 @@ impl Renderer {
                 if sending { "..." } else { "^" },
                 self.fmt_title,
                 &boxes.collapse_btn,
-                brush_muted,
+                // v0.1.7: chevron brightens while hovered.
+                if feedback.hover == HOVER_COLLAPSE {
+                    brush_text
+                } else {
+                    brush_muted
+                },
             );
             draw_line(
                 rt,
@@ -537,8 +562,12 @@ impl Renderer {
             draw_rounded(
                 rt,
                 &input_rrect,
+                // v0.1.7: focused crimson stays strongest; hover alone
+                // brightens the border to the text color.
                 if input_focused {
                     brush_crimson
+                } else if feedback.hover == HOVER_INPUT {
+                    brush_text
                 } else {
                     brush_border
                 },
@@ -556,7 +585,10 @@ impl Renderer {
                     // v0.1.5 the click set an already-true flag and the
                     // empty state drew nothing new). Placeholder shifts
                     // right to make room for the caret.
-                    draw_text(rt, "|", self.fmt_btn, &input_inner, brush_text);
+                    // v0.1.7: the caret blinks (TIMER_CARET phase).
+                    if feedback.caret_on {
+                        draw_text(rt, "|", self.fmt_btn, &input_inner, brush_text);
+                    }
                     let placeholder_rect = RectF {
                         left: input_inner.left + 9.0,
                         top: input_inner.top,
@@ -580,7 +612,7 @@ impl Renderer {
                     );
                 }
             } else {
-                let display = if input_focused {
+                let display = if input_focused && feedback.caret_on {
                     format!("{input_text}|")
                 } else {
                     input_text.to_string()
@@ -594,7 +626,16 @@ impl Renderer {
                 radius_x: 8.0,
                 radius_y: 8.0,
             };
-            fill_rounded(rt, &send_rrect, brush_crimson);
+            // v0.1.7: brighter fill while hovered or pressed.
+            fill_rounded(
+                rt,
+                &send_rrect,
+                if feedback.pressed_send || feedback.hover == HOVER_SEND {
+                    brush_crimson_hot
+                } else {
+                    brush_crimson
+                },
+            );
             let send_text_rect = RectF {
                 left: boxes.send_btn.left + 16.0,
                 top: boxes.send_btn.top + 8.0,
@@ -611,6 +652,7 @@ impl Renderer {
 
             release(brush_bubble);
             release(brush_crimson);
+            release(brush_crimson_hot);
             release(brush_border);
             release(brush_text);
             release(brush_muted);

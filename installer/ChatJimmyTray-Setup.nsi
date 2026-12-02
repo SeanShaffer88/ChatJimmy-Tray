@@ -7,7 +7,7 @@ Unicode true
 SetCompressor /SOLID lzma
 
 !ifndef VERSION
-  !define VERSION "0.1.6"
+  !define VERSION "0.1.7"
 !endif
 
 ; Source exe: pass /DEXE_SRC=<full path to chatjimmy-tray.exe> at build time.
@@ -29,7 +29,7 @@ RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
 
-VIProductVersion "0.1.6.0"
+VIProductVersion "0.1.7.0"
 VIAddVersionKey "ProductName" "ChatJimmy Tray"
 VIAddVersionKey "FileDescription" "ChatJimmy Tray Setup"
 VIAddVersionKey "FileVersion" "${VERSION}"

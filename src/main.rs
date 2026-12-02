@@ -88,7 +88,7 @@ mod win {
     use renderer::{compute_hitboxes, Renderer};
     use std::path::{Path, PathBuf};
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tray::{
         is_tray_click_toggle, is_tray_right_click, TrayIcon, CMD_TRAY_CLEAR, CMD_TRAY_CONFIG,
@@ -115,24 +115,43 @@ mod win {
         GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetFocus, GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+        GetFocus, GetKeyState, GetKeyboardLayout, GetKeyboardState, SetFocus, ToUnicodeEx,
+        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_MENU,
+        VK_RETURN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadIconW,
-        PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        TranslateMessage, CREATESTRUCTW, CW_USEDEFAULT, GWLP_USERDATA, HTCAPTION, HWND_TOPMOST,
-        MA_ACTIVATE, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE,
-        WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
+        GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsWindowVisible,
+        KillTimer, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW,
+        RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW,
+        CW_USEDEFAULT, GWLP_USERDATA, HHOOK, HTCAPTION, HWND_TOPMOST, MA_ACTIVATE, MSG,
+        SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WHEEL_DELTA, WH_KEYBOARD_LL, WM_APP, WM_CHAR, WM_CLOSE,
+        WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS,
-        WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     pub const WM_CHAT_REPLY: u32 = 0x0400 + 101;
     pub const WM_CHAT_ERROR: u32 = 0x0400 + 102;
+    /// v0.1.7: posted by the WH_KEYBOARD_LL hook proc when a key is
+    /// pressed while the popup owns the foreground (see ll_keyboard_proc).
+    pub const WM_LLKEY: u32 = WM_APP + 0x42;
     const TIMER_HIDE_DEBOUNCE: usize = 1;
+    const TIMER_CARET: usize = 2;
+    /// WM_MOUSELEAVE (0x02A3). The named const lives under the
+    /// Win32_UI_Controls feature in windows-sys 0.59, which this crate
+    /// does not enable; spelled out to avoid a feature addition for a
+    /// single message id.
+    const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+    /// Popup HWND for the LL keyboard hook (0 = none). The hook proc is
+    /// a bare extern fn with no captures, so it reads the target hwnd
+    /// from here.
+    static HOOK_HWND: AtomicUsize = AtomicUsize::new(0);
+    /// Installed WH_KEYBOARD_LL handle (0 = not installed), for a
+    /// best-effort UnhookWindowsHookEx before exit.
+    static LL_HOOK: AtomicUsize = AtomicUsize::new(0);
     /// winres embeds the app icon (assets/icon.ico) as resource id 1.
     const IDI_APP: u16 = 1;
     static FIRST_TRAY_CALLBACK: AtomicBool = AtomicBool::new(false);
@@ -188,6 +207,80 @@ mod win {
         crate::log::info("crash handlers installed (panic hook + SEH filter)");
     }
 
+    /// KBDLLHOOKSTRUCT as passed to a WH_KEYBOARD_LL proc in lparam
+    /// (defined locally; windows-sys exposes the name but a local layout
+    /// keeps the hook self-contained).
+    #[repr(C)]
+    struct KbdLlHookStruct {
+        vk_code: u32,
+        scan_code: u32,
+        flags: u32,
+        time: u32,
+        extra_info: usize,
+    }
+
+    /// WH_KEYBOARD_LL proc (v0.1.7). Field logs (v0.1.5/v0.1.6) proved
+    /// keystrokes can fail to reach the popup's message queue while the
+    /// popup provably holds foreground + keyboard focus, so this hook
+    /// observes physical key presses at the lowest level and posts them
+    /// to the popup as WM_LLKEY; the WM_LLKEY handler dedupes against
+    /// real WM_KEYDOWN deliveries and synthesizes input only when the
+    /// normal path demonstrably did not fire.
+    ///
+    /// LL hooks must return fast: no logging, no file IO, no locks —
+    /// just the foreground/visibility gate and a PostMessageW.
+    unsafe extern "system" fn ll_keyboard_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 && (wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN) {
+            let hwnd_raw = HOOK_HWND.load(Ordering::SeqCst);
+            if hwnd_raw != 0 {
+                let hwnd = hwnd_raw as HWND;
+                if GetForegroundWindow() == hwnd && IsWindowVisible(hwnd) != 0 {
+                    let kb = &*(lparam as *const KbdLlHookStruct);
+                    // Pack scanCode in the low bits and LLKHF_EXTENDED
+                    // (flags bit 0) at bit 24 of lparam.
+                    let packed = kb.scan_code | ((kb.flags & 0x01) << 24);
+                    PostMessageW(hwnd, WM_LLKEY, kb.vk_code as WPARAM, packed as LPARAM);
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), code, wparam, lparam)
+    }
+
+    /// Install the LL keyboard hook for the popup. GUI only — called
+    /// from `run()` after window creation.
+    fn install_ll_keyboard_hook(hwnd: HWND) {
+        HOOK_HWND.store(hwnd as usize, Ordering::SeqCst);
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(ll_keyboard_proc),
+                GetModuleHandleW(null_mut()),
+                0,
+            )
+        };
+        if hook.is_null() {
+            crate::log::error(&format!("llhook: install FAILED GetLastError={}", unsafe {
+                GetLastError()
+            }));
+        } else {
+            LL_HOOK.store(hook as usize, Ordering::SeqCst);
+            crate::log::info("llhook: installed ok");
+        }
+    }
+
+    /// Best-effort unhook before exit.
+    fn uninstall_ll_keyboard_hook() {
+        let hook_raw = LL_HOOK.swap(0, Ordering::SeqCst);
+        if hook_raw != 0 {
+            unsafe { UnhookWindowsHookEx(hook_raw as HHOOK) };
+        }
+        HOOK_HWND.store(0, Ordering::SeqCst);
+    }
+
     // LOCK DISCIPLINE (the v0.1.0 freeze was a violation of this rule):
     // Never hold the state lock across a Win32 call that can send or
     // dispatch a message (ShowWindow, SetFocus, SetForegroundWindow,
@@ -208,6 +301,15 @@ mod win {
         status_msg: Option<String>,
         scroll_offset: f32,
         input_focused: bool,
+        /// v0.1.7 LL-hook dedupe: (vk, when) of the most recent real
+        /// WM_KEYDOWN the normal path delivered.
+        last_real_key: Option<(u32, std::time::Instant)>,
+        /// v0.1.7 pointer feedback: hovered element (renderer::HOVER_*).
+        hover: u8,
+        /// v0.1.7: Send is visually pressed between LBUTTONDOWN/UP.
+        pressed_send: bool,
+        /// v0.1.7: caret blink phase (TIMER_CARET toggles while focused).
+        caret_on: bool,
         renderer: Option<Renderer>,
         tray: Option<TrayIcon>,
         taskbar_created_msg: u32,
@@ -231,6 +333,10 @@ mod win {
                 status_msg: None,
                 scroll_offset: 0.0,
                 input_focused: true,
+                last_real_key: None,
+                hover: renderer::HOVER_NONE,
+                pressed_send: false,
+                caret_on: true,
                 renderer: None,
                 tray: None,
                 taskbar_created_msg: 0,
@@ -277,6 +383,8 @@ mod win {
     fn show_popup(hwnd: HWND, width: i32, height: i32, reason: &str) {
         crate::log::info(&format!("popup shown (reason: {reason})"));
         unsafe { KillTimer(hwnd, TIMER_HIDE_DEBOUNCE) };
+        // v0.1.7: caret blink while the popup is shown + focused.
+        unsafe { SetTimer(hwnd, TIMER_CARET, 530, None) };
         position_above_tray(hwnd, width, height);
         // v0.1.5 diagnostic: prove activation actually landed — log the
         // BOOL results and whether this window owns foreground/focus.
@@ -300,6 +408,7 @@ mod win {
         crate::log::info(&format!("popup hidden (reason: {reason})"));
         unsafe {
             KillTimer(hwnd, TIMER_HIDE_DEBOUNCE);
+            KillTimer(hwnd, TIMER_CARET);
             ShowWindow(hwnd, SW_HIDE);
         }
     }
@@ -317,6 +426,9 @@ mod win {
         {
             let mut g = state_mutex.lock().unwrap();
             g.input_focused = false;
+            // v0.1.7: pointer feedback does not survive a hide.
+            g.hover = renderer::HOVER_NONE;
+            g.pressed_send = false;
         }
         hide_popup(hwnd, reason);
     }
@@ -349,6 +461,7 @@ mod win {
             draft: String,
             prompt_len: usize,
         }
+        let mut empty_submit = false;
         let pending = {
             let mut g = state_mutex.lock().unwrap();
             if g.sending {
@@ -360,6 +473,10 @@ mod win {
                 let text = g.input.trim().to_string();
                 if text.is_empty() {
                     crate::log::info("submit: ignored (input empty)");
+                    // v0.1.7: visible verdict too — an empty Send click
+                    // previously changed nothing on screen at all.
+                    g.status_msg = Some("Type a message first".to_string());
+                    empty_submit = true;
                     None
                 } else {
                     crate::log::info(&format!("submit: sending len={}", text.chars().count()));
@@ -387,7 +504,13 @@ mod win {
                 }
             }
         };
-        let Some(p) = pending else { return };
+        let Some(p) = pending else {
+            if empty_submit {
+                // Lock is released here; repaint so the status shows.
+                unsafe { InvalidateRect(hwnd, null_mut(), 0) };
+            }
+            return;
+        };
         crate::log::info(&format!(
             "chat send: prompt_len={} messages={}",
             p.prompt_len,
@@ -440,6 +563,90 @@ mod win {
             g.persist_if_enabled();
         }
         crate::log::info("conversation cleared");
+        unsafe { InvalidateRect(hwnd, null_mut(), 0) };
+    }
+
+    /// v0.1.7 fallback input path for WM_LLKEY: replicates the
+    /// WM_KEYDOWN effects for a key the LL hook saw but the normal
+    /// message path never delivered. Exists because field logs proved
+    /// keystrokes can fail to reach the queue while the popup holds
+    /// focus; the WM_LLKEY handler's 120 ms dedupe against real
+    /// WM_KEYDOWN deliveries prevents double input when the normal
+    /// path works.
+    fn apply_llkey_fallback(hwnd: HWND, state_mutex: &Mutex<AppState>, vk: u32, scan_code: u32) {
+        if vk == VK_ESCAPE as u32 {
+            do_hide(state_mutex, hwnd, "Esc (llkey fallback)");
+            return;
+        }
+        let ctrl = (unsafe { GetKeyState(VK_CONTROL as i32) } as u16) & 0x8000 != 0;
+        let shift = (unsafe { GetKeyState(VK_SHIFT as i32) } as u16) & 0x8000 != 0;
+        if ctrl && vk == b'L' as u32 {
+            clear_conversation(hwnd, state_mutex);
+            return;
+        }
+        if vk == VK_RETURN as u32 {
+            if shift {
+                {
+                    let mut g = state_mutex.lock().unwrap();
+                    g.input.push('\n');
+                }
+                unsafe { InvalidateRect(hwnd, null_mut(), 0) };
+            } else {
+                submit_current_input(hwnd, state_mutex);
+            }
+            return;
+        }
+        if vk == VK_BACK as u32 {
+            {
+                let mut g = state_mutex.lock().unwrap();
+                g.input.pop();
+            }
+            unsafe { InvalidateRect(hwnd, null_mut(), 0) };
+            return;
+        }
+        // Translate the vk to character(s) with the current layout.
+        let produced: Vec<char> = unsafe {
+            let mut kb_state = [0u8; 256];
+            GetKeyboardState(kb_state.as_mut_ptr());
+            // The thread's keyboard state can lag the physical state in
+            // a hook-driven path; patch the modifiers from GetKeyState.
+            for k in [VK_SHIFT, VK_CONTROL, VK_MENU] {
+                if (GetKeyState(k as i32) as u16) & 0x8000 != 0 {
+                    kb_state[k as usize] |= 0x80;
+                }
+            }
+            let mut buf = [0u16; 8];
+            let n = ToUnicodeEx(
+                vk,
+                scan_code,
+                kb_state.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+                0,
+                GetKeyboardLayout(0),
+            );
+            if n > 0 {
+                buf[..n as usize]
+                    .iter()
+                    .filter_map(|&u| char::from_u32(u as u32))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if produced.is_empty() {
+            crate::log::info(&format!("llkey fallback: no char for vk=0x{vk:02X}"));
+            return;
+        }
+        {
+            let mut g = state_mutex.lock().unwrap();
+            for ch in &produced {
+                if *ch >= ' ' {
+                    crate::log::info(&format!("llkey fallback: char 0x{:04X}", *ch as u32));
+                    g.input.push(*ch);
+                }
+            }
+        }
         unsafe { InvalidateRect(hwnd, null_mut(), 0) };
     }
 
@@ -654,6 +861,73 @@ mod win {
                 if !FIRST_WINDOW_MOUSEMOVE.swap(true, Ordering::SeqCst) {
                     crate::log::info("first window WM_MOUSEMOVE received (mouse delivery proven)");
                 }
+                // v0.1.7: hover tracking for visual feedback. Repaint
+                // only when the hovered element actually changes.
+                let x = ((lparam as u32) & 0xFFFF) as i16 as f32;
+                let y = (((lparam as u32) >> 16) & 0xFFFF) as i16 as f32;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let boxes = compute_hitboxes(
+                    (rc.right - rc.left).max(1) as f32,
+                    (rc.bottom - rc.top).max(1) as f32,
+                );
+                let hit = |r: &renderer::RectF| {
+                    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+                };
+                let new_hover = if hit(&boxes.collapse_btn) {
+                    renderer::HOVER_COLLAPSE
+                } else if hit(&boxes.send_btn) {
+                    renderer::HOVER_SEND
+                } else if hit(&boxes.input_box) {
+                    renderer::HOVER_INPUT
+                } else {
+                    renderer::HOVER_NONE
+                };
+                let changed = {
+                    let mut g = state_mutex.lock().unwrap();
+                    let changed = g.hover != new_hover;
+                    g.hover = new_hover;
+                    changed
+                };
+                // (Re-)arm leave tracking; re-arming is harmless.
+                unsafe {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                }
+                if changed {
+                    InvalidateRect(hwnd, null_mut(), 0);
+                }
+                0
+            }
+            WM_MOUSELEAVE_MSG => {
+                // v0.1.7: pointer left the window — drop hover.
+                let changed = {
+                    let mut g = state_mutex.lock().unwrap();
+                    let changed = g.hover != renderer::HOVER_NONE;
+                    g.hover = renderer::HOVER_NONE;
+                    changed
+                };
+                if changed {
+                    InvalidateRect(hwnd, null_mut(), 0);
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                // v0.1.7: release the Send pressed visual.
+                let was_pressed = {
+                    let mut g = state_mutex.lock().unwrap();
+                    let was = g.pressed_send;
+                    g.pressed_send = false;
+                    was
+                };
+                if was_pressed {
+                    InvalidateRect(hwnd, null_mut(), 0);
+                }
                 0
             }
             WM_SIZE => {
@@ -693,6 +967,11 @@ mod win {
                 let status = g.status_msg.clone();
                 let scroll = g.scroll_offset;
                 let focused = g.input_focused;
+                let feedback = renderer::UiFeedback {
+                    hover: g.hover,
+                    pressed_send: g.pressed_send,
+                    caret_on: g.caret_on,
+                };
                 if let Some(r) = &mut g.renderer {
                     r.paint(
                         hwnd,
@@ -702,6 +981,7 @@ mod win {
                         status.as_deref(),
                         scroll,
                         focused,
+                        feedback,
                     );
                 }
                 0
@@ -758,6 +1038,10 @@ mod win {
                 {
                     let mut g = state_mutex.lock().unwrap();
                     g.input_focused = true;
+                    // v0.1.7: Send pressed visual until LBUTTONUP.
+                    if verdict == "send" {
+                        g.pressed_send = true;
+                    }
                 }
                 crate::log::info(&format!(
                     "click focus grab: before_fg={before_fg} before_focus={before_focus} after_fg={after_fg} after_focus={after_focus}"
@@ -784,6 +1068,12 @@ mod win {
                 let vk = wparam as u32;
                 // v0.1.5 diagnostic: every keydown, vk code only.
                 crate::log::info(&format!("keydown vk=0x{vk:02X}"));
+                // v0.1.7: record for the WM_LLKEY dedupe — proof the
+                // normal path delivered this key.
+                {
+                    let mut g = state_mutex.lock().unwrap();
+                    g.last_real_key = Some((vk, std::time::Instant::now()));
+                }
                 let ctrl = (GetKeyState(VK_CONTROL as i32) as u16) & 0x8000 != 0;
                 let shift = (GetKeyState(VK_SHIFT as i32) as u16) & 0x8000 != 0;
                 if vk == VK_ESCAPE as u32 {
@@ -816,6 +1106,31 @@ mod win {
                 }
                 0
             }
+            WM_LLKEY => {
+                // v0.1.7: a physical key press observed by the LL hook
+                // while the popup held the foreground. If the normal
+                // path delivered the same vk within the last 120 ms it
+                // already handled the key — do nothing. Otherwise the
+                // keystroke never reached this queue (the field-proven
+                // failure), so synthesize its effect here.
+                let vk = wparam as u32;
+                let packed = lparam as u32;
+                let scan_code = packed & 0xFF;
+                let extended = ((packed >> 24) & 0x01) != 0;
+                let recent = {
+                    let g = state_mutex.lock().unwrap();
+                    matches!(g.last_real_key, Some((k, t)) if k == vk
+                        && t.elapsed() <= std::time::Duration::from_millis(120))
+                };
+                crate::log::info(&format!(
+                    "llkey: vk=0x{vk:02X} extended={extended} real_keydown_recent={recent}"
+                ));
+                if !recent {
+                    crate::log::info(&format!("llkey fallback: synthesizing vk=0x{vk:02X}"));
+                    apply_llkey_fallback(hwnd, state_mutex, vk, scan_code);
+                }
+                0
+            }
             WM_CHAR => {
                 let ch_u32 = wparam as u32;
                 // v0.1.5 diagnostic: log the CODEPOINT only (accepted or
@@ -843,6 +1158,8 @@ mod win {
                 {
                     let mut g = state_mutex.lock().unwrap();
                     g.input_focused = true;
+                    // v0.1.7: caret starts a blink cycle in the on phase.
+                    g.caret_on = true;
                 }
                 crate::log::info("focus set");
                 KillTimer(hwnd, TIMER_HIDE_DEBOUNCE);
@@ -853,6 +1170,9 @@ mod win {
                 let hide_on_blur = {
                     let mut g = state_mutex.lock().unwrap();
                     g.input_focused = false;
+                    // v0.1.7: hover feedback ends with focus.
+                    g.hover = renderer::HOVER_NONE;
+                    g.pressed_send = false;
                     g.config.hide_on_focus_loss
                 };
                 crate::log::info(&format!("focus killed (hide_on_focus_loss={hide_on_blur})"));
@@ -871,6 +1191,20 @@ mod win {
                     };
                     if IsWindowVisible(hwnd) != 0 && !focused {
                         do_hide(state_mutex, hwnd, "focus-loss timer");
+                    }
+                } else if wparam == TIMER_CARET {
+                    // v0.1.7: blink the caret while visible + focused.
+                    let toggled = {
+                        let mut g = state_mutex.lock().unwrap();
+                        if IsWindowVisible(hwnd) != 0 && g.input_focused {
+                            g.caret_on = !g.caret_on;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if toggled {
+                        InvalidateRect(hwnd, null_mut(), 0);
                     }
                 }
                 0
@@ -1108,6 +1442,9 @@ mod win {
             }
             Err(e) => crate::log::mark_fatal(&format!("tray NIM_ADD failed: {e}")),
         }
+        // v0.1.7: LL keyboard hook — diagnostic + fallback input for
+        // keystrokes that never reach this queue (see ll_keyboard_proc).
+        install_ll_keyboard_hook(hwnd);
         do_show(&state, hwnd, "launch");
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         unsafe {
@@ -1117,6 +1454,7 @@ mod win {
             }
             let _ = Arc::from_raw(arc_raw);
         }
+        uninstall_ll_keyboard_hook();
         if crate::log::is_fatal() {
             crate::log::error("exiting after a fatal error");
             crate::log::open_log_in_editor();
