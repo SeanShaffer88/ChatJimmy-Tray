@@ -11,7 +11,11 @@
 //! ID2D1Factory 14 = CreateHwndRenderTarget.
 //! ID2D1RenderTarget 8 = CreateSolidColorBrush, 15 = DrawLine,
 //! 18 = DrawRoundedRectangle, 19 = FillRoundedRectangle,
-//! 27 = DrawText, 45 = Clear, 46 = BeginDraw, 47 = EndDraw.
+//! 27 = DrawBitmap, 28 = DrawText, 29 = DrawTextLayout,
+//! 46 = Clear, 47 = BeginDraw, 48 = EndDraw, 52 = GetSize.
+//! (v0.1.1 shipped 27/45/46/47 for DrawText/Clear/BeginDraw/EndDraw —
+//! off by one, so no frame was ever presented and the popup painted
+//! solid black; corrected in v0.1.2 against the map above.)
 //! IDWriteFactory 15 = CreateTextFormat.
 //! IDWriteTextFormat 3 = SetTextAlignment.
 //!
@@ -212,10 +216,26 @@ pub struct Renderer {
     fmt_body_right: *mut c_void,
     fmt_btn: *mut c_void,
     fmt_small: *mut c_void,
+    /// Set once the first successful EndDraw has been logged, so the
+    /// log proves frames present without logging every frame.
+    paint_logged: bool,
 }
 
 impl Renderer {
     pub fn new(hwnd: HWND) -> Result<Self, String> {
+        match Self::build(hwnd) {
+            Ok(r) => {
+                crate::log::info("renderer created ok");
+                Ok(r)
+            }
+            Err(e) => {
+                crate::log::error(&format!("renderer creation failed: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    fn build(hwnd: HWND) -> Result<Self, String> {
         let mut d2d_factory: *mut c_void = null_mut();
         let hr = unsafe {
             D2D1CreateFactory(
@@ -250,6 +270,7 @@ impl Renderer {
             fmt_body_right,
             fmt_btn,
             fmt_small,
+            paint_logged: false,
         };
         renderer.ensure_render_target(hwnd)?;
         Ok(renderer)
@@ -293,9 +314,12 @@ impl Renderer {
             f(self.d2d_factory, &rt_props, &hwnd_props, &mut rt)
         };
         if hr < 0 || rt.is_null() {
-            return Err(format!("CreateHwndRenderTarget failed: 0x{hr:08X}"));
+            let e = format!("CreateHwndRenderTarget failed: 0x{hr:08X}");
+            crate::log::error(&format!("render target creation failed: {e}"));
+            return Err(e);
         }
         self.render_target = rt;
+        crate::log::info(&format!("render target created ({w}x{h})"));
         Ok(())
     }
 
@@ -319,7 +343,8 @@ impl Renderer {
         scroll_offset: f32,
         input_focused: bool,
     ) {
-        if self.ensure_render_target(hwnd).is_err() {
+        if let Err(e) = self.ensure_render_target(hwnd) {
+            crate::log::error(&format!("paint skipped, no render target: {e}"));
             unsafe { ValidateRect(hwnd, null_mut()) };
             return;
         }
@@ -543,8 +568,12 @@ impl Renderer {
 
             let hr = end_draw(rt);
             if hr < 0 {
+                crate::log::error(&format!("EndDraw failed: 0x{hr:08X}"));
                 release(self.render_target);
                 self.render_target = null_mut();
+            } else if !self.paint_logged {
+                self.paint_logged = true;
+                crate::log::info(&format!("first paint presented ok (EndDraw hr=0x{hr:08X})"));
             }
         }
         unsafe { ValidateRect(hwnd, null_mut()) };
@@ -630,17 +659,17 @@ unsafe fn make_brush(rt: *mut c_void, color: ColorF) -> *mut c_void {
 }
 
 unsafe fn begin_draw(rt: *mut c_void) {
-    let f: unsafe extern "system" fn(*mut c_void) = slot(rt, 46);
+    let f: unsafe extern "system" fn(*mut c_void) = slot(rt, 47);
     f(rt);
 }
 
 unsafe fn end_draw(rt: *mut c_void) -> i32 {
-    let f: unsafe extern "system" fn(*mut c_void, *mut u64, *mut u64) -> i32 = slot(rt, 47);
+    let f: unsafe extern "system" fn(*mut c_void, *mut u64, *mut u64) -> i32 = slot(rt, 48);
     f(rt, null_mut(), null_mut())
 }
 
 unsafe fn clear(rt: *mut c_void, color: &ColorF) {
-    let f: unsafe extern "system" fn(*mut c_void, *const ColorF) = slot(rt, 45);
+    let f: unsafe extern "system" fn(*mut c_void, *const ColorF) = slot(rt, 46);
     f(rt, color);
 }
 
@@ -695,6 +724,6 @@ unsafe fn draw_text(
         *mut c_void,
         u32,
         u32,
-    ) = slot(rt, 27);
+    ) = slot(rt, 28);
     f(rt, wide.as_ptr(), wide.len() as u32, fmt, rect, brush, 0, 0);
 }

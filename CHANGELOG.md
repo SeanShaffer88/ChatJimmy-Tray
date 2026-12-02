@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 — 2026-12-01
+
+* **Fixed: popup rendered solid black (field report on v0.1.1).** Four hand-rolled `ID2D1RenderTarget` vtable slots in the renderer were off by one against the real `d2d1.h` layout: DrawText was calling a DrawBitmap overload (27 → 28), Clear was calling RestoreDrawingState (45 → 46), BeginDraw was calling Clear (46 → 47), and EndDraw was calling BeginDraw (47 → 48) — so no frame was ever presented. All slots re-verified against the SDK header map.
+* **Added: renderer logging.** Renderer creation (success, or the failing step + HRESULT), render-target creation/recreation, the first presented frame, and every EndDraw failure are now written to `data\chatjimmy.log`; a renderer that fails to initialise in the paint handler logs there too instead of failing silently.
+* **Fixed: log flooding.** Tray `WM_MOUSEMOVE` hover callbacks are no longer logged line-by-line (they filled v0.1.1 field logs); all other tray callbacks, including the first-callback heartbeat, are still logged.
+
 ## 0.1.1 — 2026-12-01
 
 * **Fixed: tray icon appeared but the app was frozen (field report).** Root cause: the UI thread held the app-state mutex across Win32 calls that synchronously re-enter the window procedure (`ShowWindow`/`SetFocus` at launch, `TrackPopupMenu` for the tray menu), whose handlers tried to lock the same non-reentrant mutex — a self-deadlock. All handlers now follow a strict lock discipline: lock briefly, update plain state, drop the lock, then make Win32 calls. The tray icon, popup toggle, and context menu work again.

@@ -471,10 +471,15 @@ mod win {
                 if !FIRST_TRAY_CALLBACK.swap(true, Ordering::SeqCst) {
                     crate::log::info("first tray callback received (delivery proven)");
                 }
-                crate::log::info(&format!(
-                    "tray callback: mouse_msg=0x{mouse:04X} ({}) wparam={wparam}",
-                    tray::mouse_msg_name(mouse)
-                ));
+                // WM_MOUSEMOVE (0x0200) is not logged per-callback: it
+                // floods the log (hundreds of lines per hover). Every
+                // other mouse message is logged.
+                if mouse != 0x0200 {
+                    crate::log::info(&format!(
+                        "tray callback: mouse_msg=0x{mouse:04X} ({}) wparam={wparam}",
+                        tray::mouse_msg_name(mouse)
+                    ));
+                }
                 if is_tray_click_toggle(wparam, lparam) {
                     toggle_popup(state_mutex, hwnd, "tray left-click");
                 } else if is_tray_right_click(lparam) {
@@ -575,8 +580,11 @@ mod win {
                 // cannot re-enter a locking handler.
                 let mut g = state_mutex.lock().unwrap();
                 if g.renderer.is_none() {
-                    if let Ok(r) = Renderer::new(hwnd) {
-                        g.renderer = Some(r);
+                    match Renderer::new(hwnd) {
+                        Ok(r) => g.renderer = Some(r),
+                        Err(e) => crate::log::error(&format!(
+                            "WM_PAINT: renderer unavailable, popup cannot paint: {e}"
+                        )),
                     }
                 }
                 // Clone paint inputs so the renderer can be borrowed
