@@ -4,7 +4,7 @@
 # NOTE: `version` here must match Cargo.toml; build-release.ps1 also
 # passes --version from Cargo.toml, which wins at pack time.
 program_name = "ChatJimmy Tray"
-version = "0.2.0"
+version = "0.2.1"
 tagline = "Minimalist charcoal-and-crimson Windows tray client for chatjimmy.ai"
 exe_name = "chatjimmy-tray.exe"
 publisher = "Sean Shaffer"
