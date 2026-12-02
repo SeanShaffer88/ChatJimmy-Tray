@@ -192,10 +192,10 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
         GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsWindowVisible,
-        KillTimer, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW,
+        KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW,
         RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
         SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CREATESTRUCTW,
-        CW_USEDEFAULT, GWLP_USERDATA, HHOOK, HTCAPTION, HWND_TOPMOST, MA_ACTIVATE, MSG,
+        CW_USEDEFAULT, GWLP_USERDATA, HHOOK, HTCAPTION, HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE, MSG,
         SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WHEEL_DELTA, WH_KEYBOARD_LL, WM_APP, WM_CHAR, WM_CLOSE,
         WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS,
@@ -1754,7 +1754,9 @@ mod win {
             cbWndExtra: 0,
             hInstance: hinstance,
             hIcon: app_icon,
-            hCursor: null_mut(),
+            // Class cursor must be the arrow: null leaves the launch
+            // busy cursor stuck on the window (field report v0.1.9).
+            hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
             hbrBackground: null_mut(),
             lpszMenuName: null_mut(),
             lpszClassName: class_name.as_ptr(),

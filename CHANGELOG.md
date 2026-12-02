@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.10 — 2026-12-01
+
+* **Fixed: busy cursor over the whole popup (field report on v0.1.9).** The mouse cursor showed the busy (app-starting) cursor over every part of the window. Root cause: the window class was registered with `hCursor: null_mut()` and the app has no `WM_SETCURSOR` handler, so the busy cursor Windows shows while an app launches was never replaced over this window. **Fix:** the class is now registered with the standard arrow cursor — `hCursor: LoadCursorW(null_mut(), IDC_ARROW)` — a one-line change; no other behavior changes.
+
 ## 0.1.9 — 2026-12-01
 
 * **Fixed: sent message and reply never appeared in the window (field report on v0.1.8).** The v0.1.8 field log proved the round trip works end to end — `submit: sending len=5`, `chat reply: len=32`, `chat reply delivered to UI: len=32` — yet the chat area stayed blank. Root cause: submit and the reply handler set `scroll_offset = 1e6` as a scroll-to-bottom sentinel, and `paint` started the history at `y = chat_area.top + 6 - scroll_offset` (≈ −999,948), re-anchoring only when the estimated content height overflowed the view. Any conversation that fits the view therefore painted every bubble ~1e6 px above the manual clip test, so nothing drew — and the placeholder only draws when there are no messages, so the area went blank from the first send onward. **Fix:** the per-message height estimate is now `renderer::estimate_content_height` (shared with the wheel handler), and the sentinel anchors to the bottom only on overflow; when the content fits, the history draws from the top exactly like offset 0.
