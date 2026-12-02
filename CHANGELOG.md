@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.2.1] - 2026-12-01
 
 * **Setup packager switched from NSIS to CrimsonInstall.** `scripts/build-release.ps1` now packs `ChatJimmyTray-v<Version>-x64-Setup.exe` with CrimsonInstall (`packaging/installer.toml`) instead of `makensis`: the project's VERSIONINFO and `assets/icon.ico` are stamped into the installer, the payload bundle is appended, and the script inspect-verifies the stamped identity (program name, version, publisher) before writing `SHA256SUMS.txt`. The installer offers the same startup options as before (start with Windows / run in tray / start minimized, all off by default). Release shape is unchanged: Setup.exe + Portable.zip + SHA256SUMS.txt. `installer/ChatJimmyTray-Setup.nsi` is kept in the tree, superseded, for reference. Proof pack + inspect output from the v0.2.0 portable payload lives in `packaging/proof/`. No application code changes.
 
