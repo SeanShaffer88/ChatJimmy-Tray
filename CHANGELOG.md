@@ -1,6 +1,13 @@
 # Changelog
 
+## 0.1.3 — 2026-12-01
+
+* **Session logger: `data\run.log`, with redaction.** The diagnostic log (introduced in v0.1.1 as `chatjimmy.log`) is now the session log `data\run.log` — same timestamped actions/errors, 512 KB rotation (to `run.log.old`), and the tray `Open Log File` item, `--help`, and docs point at the new name; an old `chatjimmy.log` is left untouched. Every line now passes through a hand-rolled redactor in the write path (no new dependencies): values of sensitive keys (`password`, `token`, `api_key`, `secret`, `authorization`, `cookie`, `session`, and similar) in `key=value` / `key: value` pairs and URL query parameters, plus `Bearer` / `Basic` credentials anywhere in a line, are replaced with `***`. Chat content is still never logged (lengths only); redaction is defence-in-depth.
+* **Added: crash / error exit handler (GUI only).** A panic hook and a `SetUnhandledExceptionFilter` handler (which logs the exception code, then returns `EXCEPTION_CONTINUE_SEARCH`) flag the run as fatal, as do window-creation failure, tray-icon registration failure, and renderer initialisation failure. When the run is flagged fatal, the app automatically opens `run.log` in the default text editor — from the panic hook / exception filter themselves (the release profile is `panic = abort`, so waiting for `main` to return would be too late), or at the end of `main` for error exits that shut down normally — at most once per process. A clean exit via the tray menu never opens the editor, and the headless/CLI paths never install the handlers.
+
 ## 0.1.2 — 2026-12-01
+
+*Note: v0.1.2 was not separately released — v0.1.3 supersedes it.*
 
 * **Fixed: popup rendered solid black (field report on v0.1.1).** Four hand-rolled `ID2D1RenderTarget` vtable slots in the renderer were off by one against the real `d2d1.h` layout: DrawText was calling a DrawBitmap overload (27 → 28), Clear was calling RestoreDrawingState (45 → 46), BeginDraw was calling Clear (46 → 47), and EndDraw was calling BeginDraw (47 → 48) — so no frame was ever presented. All slots re-verified against the SDK header map.
 * **Added: renderer logging.** Renderer creation (success, or the failing step + HRESULT), render-target creation/recreation, the first presented frame, and every EndDraw failure are now written to `data\chatjimmy.log`; a renderer that fails to initialise in the paint handler logs there too instead of failing silently.

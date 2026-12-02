@@ -104,6 +104,9 @@ mod win {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -132,6 +135,54 @@ mod win {
     /// winres embeds the app icon (assets/icon.ico) as resource id 1.
     const IDI_APP: u16 = 1;
     static FIRST_TRAY_CALLBACK: AtomicBool = AtomicBool::new(false);
+    static INSIDE_EXCEPTION_FILTER: AtomicBool = AtomicBool::new(false);
+    static RENDERER_FATAL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+    /// Last-resort crash reporting: if the process dies from an
+    /// unhandled SEH exception, append the exception code to run.log,
+    /// flag the run fatal, and open run.log in the default editor, then
+    /// let the default termination proceed (EXCEPTION_CONTINUE_SEARCH).
+    /// Kept minimal: no state lock, only the leaf logger + ShellExecute.
+    unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        if INSIDE_EXCEPTION_FILTER.swap(true, Ordering::SeqCst) {
+            return 0;
+        }
+        let code: u32 = if !info.is_null() && !(*info).ExceptionRecord.is_null() {
+            (*(*info).ExceptionRecord).ExceptionCode as u32
+        } else {
+            0
+        };
+        crate::log::mark_fatal(&format!("unhandled exception: code=0x{code:08X}"));
+        crate::log::open_log_in_editor();
+        0 // EXCEPTION_CONTINUE_SEARCH
+    }
+
+    /// Install the panic hook + SEH filter. GUI mode only — called from
+    /// `run()` after the CLI arg paths have been handled, so headless /
+    /// --help / --clean runs never open an editor. The release profile is
+    /// panic=abort, so the panic hook itself must open the log: control
+    /// may never return to the end of `run()`.
+    fn install_crash_handlers() {
+        std::panic::set_hook(Box::new(|info| {
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<unknown payload>".to_string()
+            };
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown location>".to_string());
+            crate::log::mark_fatal(&format!("panic: {payload} at {location}"));
+            crate::log::open_log_in_editor();
+        }));
+        unsafe {
+            SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
+        }
+        crate::log::info("crash handlers installed (panic hook + SEH filter)");
+    }
 
     // LOCK DISCIPLINE (the v0.1.0 freeze was a violation of this rule):
     // Never hold the state lock across a Win32 call that can send or
@@ -582,9 +633,15 @@ mod win {
                 if g.renderer.is_none() {
                     match Renderer::new(hwnd) {
                         Ok(r) => g.renderer = Some(r),
-                        Err(e) => crate::log::error(&format!(
-                            "WM_PAINT: renderer unavailable, popup cannot paint: {e}"
-                        )),
+                        Err(e) => {
+                            // Fatal (popup can never paint), but WM_PAINT
+                            // retries — record it only once.
+                            if !RENDERER_FATAL_LOGGED.swap(true, Ordering::SeqCst) {
+                                crate::log::mark_fatal(&format!(
+                                    "WM_PAINT: renderer unavailable, popup cannot paint: {e}"
+                                ));
+                            }
+                        }
                     }
                 }
                 // Clone paint inputs so the renderer can be borrowed
@@ -864,6 +921,10 @@ mod win {
             }
             std::process::exit(super::run_headless_prompt(prompt.trim()));
         }
+        // GUI mode from here on: arm the crash exit handler (panic hook +
+        // SEH filter). The CLI paths above never reach this, so they can
+        // never pop open an editor.
+        install_crash_handlers();
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
@@ -941,7 +1002,7 @@ mod win {
             )
         };
         if hwnd.is_null() {
-            crate::log::error(&format!(
+            crate::log::mark_fatal(&format!(
                 "window creation failed: GetLastError={}",
                 unsafe { GetLastError() }
             ));
@@ -967,7 +1028,7 @@ mod win {
                 let mut g = state.lock().unwrap();
                 g.tray = Some(tray);
             }
-            Err(e) => crate::log::error(&format!("tray NIM_ADD failed: {e}")),
+            Err(e) => crate::log::mark_fatal(&format!("tray NIM_ADD failed: {e}")),
         }
         do_show(&state, hwnd, "launch");
         let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -978,7 +1039,12 @@ mod win {
             }
             let _ = Arc::from_raw(arc_raw);
         }
-        crate::log::info("clean exit");
+        if crate::log::is_fatal() {
+            crate::log::error("exiting after a fatal error");
+            crate::log::open_log_in_editor();
+        } else {
+            crate::log::info("clean exit");
+        }
     }
 }
 
@@ -1001,4 +1067,10 @@ fn main() {
         }
     }
     win::run();
+    // Covers fatal early returns from run() that never reached the
+    // message loop (e.g. window creation failure). Once-guarded, and
+    // FATAL is only ever set on the GUI path, so CLI runs skip this.
+    if log::is_fatal() {
+        log::open_log_in_editor();
+    }
 }
