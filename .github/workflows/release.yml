@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Check the tag matches the Cargo.toml version
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Could not read the package version from Cargo.toml" }
+          if ("v$($Matches[1])" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $($Matches[1])" }
+      - name: Download the CrimsonInstall packager (pinned)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "crimsoninstall"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir "CrimsonInstall-v0.7.1-x64-Setup.exe"
+          Invoke-WebRequest -Uri "https://github.com/SeanShaffer88/CrimsonInstall/releases/download/v0.7.1/CrimsonInstall-v0.7.1-x64-Setup.exe" -OutFile $exe
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+          if ($hash -ne "65447b55ee85c68d9d1434c7f5619b5049abce296b16745693bea05ed0f81d2a") { throw "CrimsonInstall packager SHA256 mismatch: $hash" }
+          "CRIMSONINSTALL_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build and package (scripts/build-release.ps1)
+        shell: pwsh
+        run: scripts/build-release.ps1
+      - name: Extract release notes (this version's CHANGELOG section only)
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".Substring(1)
+          $capture = $false
+          $notes = New-Object System.Collections.Generic.List[string]
+          foreach ($line in Get-Content CHANGELOG.md) {
+            if ($line -match "^## \[") {
+              if ($capture) { break }
+              if ($line -match "^## \[$([regex]::Escape($version))\]") { $capture = $true }
+              continue
+            }
+            if ($capture) { $notes.Add($line) }
+          }
+          if (-not $capture -or $notes.Count -eq 0) { throw "No CHANGELOG section found for version $version" }
+          ($notes -join "`n").Trim() | Set-Content -Path release-notes.md -NoNewline
+      - name: Create GitHub release with staged assets
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          name: ChatJimmy Tray ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: |
+            dist/ChatJimmyTray-*-x64-Setup.exe
+            dist/ChatJimmyTray-*-x64-Portable.zip
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true
