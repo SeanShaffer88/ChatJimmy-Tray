@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+- **Releases are tag-only now.** Pushing a version tag runs the
+  release workflow: it checks the tag against the Cargo.toml
+  version, downloads the pinned CrimsonInstall packager, runs
+  `scripts/build-release.ps1`, and creates the release with this
+  version's changelog section as the notes. Nothing is built or
+  uploaded by hand.
+
 ## [0.2.3] - 2026-12-02
 
 Installer-only release: the app is unchanged from 0.2.2. The setup is re-packed with CrimsonInstall v0.7.1, which fixes three installer bugs found by running the 0.2.2 setup:
