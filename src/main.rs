@@ -2,6 +2,7 @@
 
 mod client;
 mod config;
+mod log;
 #[cfg(windows)]
 mod renderer;
 #[cfg(windows)]
@@ -10,13 +11,25 @@ mod tray;
 use client::{send_chat, ChatMessage};
 use config::{clean_local_data, data_dir, load_or_create_config};
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn help_text() -> String {
+    format!(
+        "ChatJimmy Tray v{VERSION}\n\
+         Usage:\n  \
+           chatjimmy-tray.exe                     Run tray popup client\n  \
+           chatjimmy-tray.exe --headless \"...\"    Send single prompt via CLI\n  \
+           chatjimmy-tray.exe --clean             Remove local data/ directory\n\
+         Log file (local only, no telemetry): {}",
+        log::log_path(&data_dir()).display()
+    )
+}
+
 #[cfg(not(windows))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "ChatJimmy Tray v0.1.0\nUsage:\n  chatjimmy-tray.exe                     Run tray popup client\n  chatjimmy-tray.exe --headless \"...\"    Send single prompt via CLI\n  chatjimmy-tray.exe --clean             Remove local data/ directory"
-        );
+        println!("{}", help_text());
         return;
     }
     if args.iter().any(|a| a == "--clean" || a == "--uninstall") {
@@ -34,10 +47,16 @@ fn main() {
     eprintln!("ChatJimmy Tray GUI is Windows-only; use --headless on this platform.");
 }
 
-#[cfg(not(windows))]
 fn run_headless_prompt(prompt: &str) -> i32 {
     let dir = data_dir();
+    log::init(&dir);
     let cfg = load_or_create_config(&dir);
+    log::info(&format!(
+        "headless run: prompt_len={} endpoint={} model={}",
+        prompt.chars().count(),
+        cfg.endpoint,
+        cfg.model
+    ));
     let msgs = vec![ChatMessage {
         role: "user".to_string(),
         content: prompt.to_string(),
@@ -50,36 +69,12 @@ fn run_headless_prompt(prompt: &str) -> i32 {
         &msgs,
     ) {
         Ok(reply) => {
+            log::info(&format!("headless reply: len={}", reply.chars().count()));
             println!("{reply}");
             0
         }
         Err(err) => {
-            eprintln!("{err}");
-            1
-        }
-    }
-}
-
-#[cfg(windows)]
-fn run_headless_prompt(prompt: &str) -> i32 {
-    let dir = data_dir();
-    let cfg = load_or_create_config(&dir);
-    let msgs = vec![ChatMessage {
-        role: "user".to_string(),
-        content: prompt.to_string(),
-    }];
-    match send_chat(
-        &cfg.endpoint,
-        &cfg.model,
-        &cfg.system_prompt,
-        cfg.top_k,
-        &msgs,
-    ) {
-        Ok(reply) => {
-            println!("{reply}");
-            0
-        }
-        Err(err) => {
+            log::error(&format!("headless error: {err}"));
             eprintln!("{err}");
             1
         }
@@ -91,12 +86,13 @@ mod win {
     use super::*;
     use config::{load_history, save_history, AppConfig};
     use renderer::{compute_hitboxes, Renderer};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use tray::{
         is_tray_click_toggle, is_tray_right_click, TrayIcon, CMD_TRAY_CLEAR, CMD_TRAY_CONFIG,
-        CMD_TRAY_EXIT, CMD_TRAY_TOGGLE, WM_TRAYICON,
+        CMD_TRAY_EXIT, CMD_TRAY_LOG, CMD_TRAY_TOGGLE, WM_TRAYICON,
     };
     use windows_sys::Win32::Foundation::{
         GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -121,18 +117,32 @@ mod win {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-        GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
-        RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CW_USEDEFAULT, GWLP_USERDATA,
-        HTCAPTION, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WHEEL_DELTA, WM_CHAR,
-        WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadIconW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
+        CW_USEDEFAULT, GWLP_USERDATA, HTCAPTION, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SW_HIDE,
+        SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
+        WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SIZE,
+        WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     pub const WM_CHAT_REPLY: u32 = 0x0400 + 101;
     pub const WM_CHAT_ERROR: u32 = 0x0400 + 102;
     const TIMER_HIDE_DEBOUNCE: usize = 1;
+    /// winres embeds the app icon (assets/icon.ico) as resource id 1.
+    const IDI_APP: u16 = 1;
+    static FIRST_TRAY_CALLBACK: AtomicBool = AtomicBool::new(false);
+
+    // LOCK DISCIPLINE (the v0.1.0 freeze was a violation of this rule):
+    // Never hold the state lock across a Win32 call that can send or
+    // dispatch a message (ShowWindow, SetFocus, SetForegroundWindow,
+    // SetWindowPos, TrackPopupMenu, ShellExecuteW, ...). Such calls
+    // synchronously re-enter wnd_proc (WM_SETFOCUS / WM_KILLFOCUS /
+    // WM_COMMAND), whose handlers lock the same non-reentrant Mutex.
+    // Every handler therefore follows: lock briefly -> read/update plain
+    // state + decide -> DROP the lock -> perform Win32 calls.
+    // (Shell_NotifyIconW and InvalidateRect do not dispatch messages to
+    // this window; brief use under a short lock is safe where noted.)
 
     pub struct AppState {
         data_dir: PathBuf,
@@ -207,10 +217,12 @@ mod win {
         }
     }
 
-    fn show_popup(hwnd: HWND, state: &mut AppState) {
+    /// Win32-only popup show. Callers must NOT hold the state lock:
+    /// ShowWindow/SetFocus synchronously deliver WM_SETFOCUS.
+    fn show_popup(hwnd: HWND, width: i32, height: i32, reason: &str) {
+        crate::log::info(&format!("popup shown (reason: {reason})"));
         unsafe { KillTimer(hwnd, TIMER_HIDE_DEBOUNCE) };
-        position_above_tray(hwnd, state.config.popup_width, state.config.popup_height);
-        state.input_focused = true;
+        position_above_tray(hwnd, width, height);
         unsafe {
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
@@ -219,50 +231,110 @@ mod win {
         }
     }
 
-    fn hide_popup(hwnd: HWND, state: &mut AppState) {
+    /// Win32-only popup hide. Callers must NOT hold the state lock.
+    fn hide_popup(hwnd: HWND, reason: &str) {
+        crate::log::info(&format!("popup hidden (reason: {reason})"));
         unsafe {
             KillTimer(hwnd, TIMER_HIDE_DEBOUNCE);
             ShowWindow(hwnd, SW_HIDE);
         }
-        state.input_focused = false;
     }
 
-    fn submit_current_input(hwnd: HWND, state: &mut AppState) {
-        if state.sending {
-            return;
+    fn do_show(state_mutex: &Mutex<AppState>, hwnd: HWND, reason: &str) {
+        let (w, h) = {
+            let mut g = state_mutex.lock().unwrap();
+            g.input_focused = true;
+            (g.config.popup_width, g.config.popup_height)
+        };
+        show_popup(hwnd, w, h, reason);
+    }
+
+    fn do_hide(state_mutex: &Mutex<AppState>, hwnd: HWND, reason: &str) {
+        {
+            let mut g = state_mutex.lock().unwrap();
+            g.input_focused = false;
         }
-        let text = state.input.trim().to_string();
-        if text.is_empty() {
-            return;
+        hide_popup(hwnd, reason);
+    }
+
+    fn toggle_popup(state_mutex: &Mutex<AppState>, hwnd: HWND, reason: &str) {
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            do_hide(state_mutex, hwnd, reason);
+        } else {
+            do_show(state_mutex, hwnd, reason);
         }
-        // Preserve draft on failure: keep a copy; on error it is restored.
-        let draft = state.input.clone();
-        state.status_msg = None;
-        state.input.clear();
-        state.sending = true;
-        state.messages.push(ChatMessage {
-            role: "user".to_string(),
-            content: text,
-        });
-        state.persist_if_enabled();
-        state.scroll_offset = 1e6;
-        if let Some(tray) = &state.tray {
-            tray.update_tooltip("ChatJimmy AI - Thinking...");
+    }
+
+    /// Brief lock to update the tray tooltip. Shell_NotifyIconW does not
+    /// dispatch messages to this window, so this cannot re-enter wnd_proc.
+    fn update_tray_tooltip(state_mutex: &Mutex<AppState>, tip: &str) {
+        if let Ok(g) = state_mutex.lock() {
+            if let Some(tray) = &g.tray {
+                tray.update_tooltip(tip);
+            }
         }
+    }
+
+    fn submit_current_input(hwnd: HWND, state_mutex: &Mutex<AppState>) {
+        struct Pending {
+            endpoint: String,
+            model: String,
+            sys_prompt: String,
+            top_k: u32,
+            snapshot: Vec<ChatMessage>,
+            draft: String,
+            prompt_len: usize,
+        }
+        let pending = {
+            let mut g = state_mutex.lock().unwrap();
+            if g.sending {
+                None
+            } else {
+                let text = g.input.trim().to_string();
+                if text.is_empty() {
+                    None
+                } else {
+                    // Preserve draft on failure: keep a copy; on error it
+                    // is restored and the optimistic bubble dropped.
+                    let draft = g.input.clone();
+                    g.status_msg = None;
+                    g.input.clear();
+                    g.sending = true;
+                    g.messages.push(ChatMessage {
+                        role: "user".to_string(),
+                        content: text.clone(),
+                    });
+                    g.persist_if_enabled();
+                    g.scroll_offset = 1e6;
+                    Some(Pending {
+                        endpoint: g.config.endpoint.clone(),
+                        model: g.config.model.clone(),
+                        sys_prompt: g.config.system_prompt.clone(),
+                        top_k: g.config.top_k,
+                        snapshot: g.messages.clone(),
+                        draft,
+                        prompt_len: text.chars().count(),
+                    })
+                }
+            }
+        };
+        let Some(p) = pending else { return };
+        crate::log::info(&format!(
+            "chat send: prompt_len={} messages={}",
+            p.prompt_len,
+            p.snapshot.len()
+        ));
+        update_tray_tooltip(state_mutex, "ChatJimmy AI - Thinking...");
         unsafe { InvalidateRect(hwnd, null_mut(), 0) };
-        let endpoint = state.config.endpoint.clone();
-        let model = state.config.model.clone();
-        let sys_prompt = state.config.system_prompt.clone();
-        let top_k = state.config.top_k;
-        let snapshot = state.messages.clone();
         let hwnd_raw = hwnd as isize;
         std::thread::spawn(move || {
             unsafe {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             let target_hwnd = hwnd_raw as HWND;
-            match send_chat(&endpoint, &model, &sys_prompt, top_k, &snapshot) {
+            match send_chat(&p.endpoint, &p.model, &p.sys_prompt, p.top_k, &p.snapshot) {
                 Ok(reply) => {
+                    crate::log::info(&format!("chat reply: len={}", reply.chars().count()));
                     let boxed = Box::new(reply);
                     unsafe {
                         PostMessageW(
@@ -274,8 +346,9 @@ mod win {
                     }
                 }
                 Err(err) => {
+                    crate::log::error(&format!("chat error: {err}"));
                     // Pack draft + error so UI can restore the draft.
-                    let boxed = Box::new(format!("{draft}\u{1}\u{1}{err}"));
+                    let boxed = Box::new(format!("{}\u{1}\u{1}{err}", p.draft));
                     unsafe {
                         PostMessageW(
                             target_hwnd,
@@ -289,17 +362,20 @@ mod win {
         });
     }
 
-    fn clear_conversation(hwnd: HWND, state: &mut AppState) {
-        state.messages.clear();
-        state.status_msg = None;
-        state.scroll_offset = 0.0;
-        state.persist_if_enabled();
+    fn clear_conversation(hwnd: HWND, state_mutex: &Mutex<AppState>) {
+        {
+            let mut g = state_mutex.lock().unwrap();
+            g.messages.clear();
+            g.status_msg = None;
+            g.scroll_offset = 0.0;
+            g.persist_if_enabled();
+        }
+        crate::log::info("conversation cleared");
         unsafe { InvalidateRect(hwnd, null_mut(), 0) };
     }
 
-    fn open_config_file(state: &AppState) {
-        let path = config::config_path(&state.data_dir);
-        let _ = load_or_create_config(&state.data_dir);
+    /// ShellExecuteW "open" — must be called WITHOUT the state lock held.
+    fn shell_open(path: &Path) {
         let file_w: Vec<u16> = path
             .to_string_lossy()
             .encode_utf16()
@@ -371,45 +447,87 @@ mod win {
             g.taskbar_created_msg
         };
         if taskbar_msg != 0 && msg == taskbar_msg {
-            if let Ok(mut g) = state_mutex.lock() {
-                if let Some(tray) = &mut g.tray {
-                    let _ = tray.add();
+            crate::log::info("TaskbarCreated: re-registering tray icon");
+            // Take the tray out so no lock is held across Shell_NotifyIconW.
+            let taken = {
+                let mut g = state_mutex.lock().unwrap();
+                g.tray.take()
+            };
+            if let Some(mut tray) = taken {
+                match tray.add() {
+                    Ok(()) => crate::log::info("tray NIM_ADD (TaskbarCreated): ok"),
+                    Err(e) => crate::log::error(&format!("tray NIM_ADD failed: {e}")),
+                }
+                let mut g = state_mutex.lock().unwrap();
+                if g.tray.is_none() {
+                    g.tray = Some(tray);
                 }
             }
             return 0;
         }
         match msg {
             WM_TRAYICON => {
+                let mouse = tray::decode_tray_lparam(lparam);
+                if !FIRST_TRAY_CALLBACK.swap(true, Ordering::SeqCst) {
+                    crate::log::info("first tray callback received (delivery proven)");
+                }
+                crate::log::info(&format!(
+                    "tray callback: mouse_msg=0x{mouse:04X} ({}) wparam={wparam}",
+                    tray::mouse_msg_name(mouse)
+                ));
                 if is_tray_click_toggle(wparam, lparam) {
-                    let mut g = state_mutex.lock().unwrap();
-                    if IsWindowVisible(hwnd) != 0 {
-                        hide_popup(hwnd, &mut g);
-                    } else {
-                        show_popup(hwnd, &mut g);
-                    }
+                    toggle_popup(state_mutex, hwnd, "tray left-click");
                 } else if is_tray_right_click(lparam) {
-                    let g = state_mutex.lock().unwrap();
-                    if let Some(tray) = &g.tray {
+                    crate::log::info("tray context menu opening");
+                    // Take the tray out of the state BEFORE TrackPopupMenu:
+                    // its modal loop dispatches WM_COMMAND, whose handler
+                    // locks the state mutex — holding it here deadlocked
+                    // v0.1.0. The tray is restored when the menu closes.
+                    let taken = {
+                        let mut g = state_mutex.lock().unwrap();
+                        g.tray.take()
+                    };
+                    if let Some(tray) = taken {
                         tray.show_context_menu();
+                        let mut g = state_mutex.lock().unwrap();
+                        if g.tray.is_none() {
+                            g.tray = Some(tray);
+                        }
                     }
                 }
                 0
             }
             WM_COMMAND => {
                 let cmd = wparam & 0xFFFF;
-                let mut g = state_mutex.lock().unwrap();
+                crate::log::info(&format!(
+                    "tray menu command: id={cmd} ({})",
+                    tray::command_name(cmd)
+                ));
                 match cmd {
-                    CMD_TRAY_TOGGLE => {
-                        if IsWindowVisible(hwnd) != 0 {
-                            hide_popup(hwnd, &mut g);
-                        } else {
-                            show_popup(hwnd, &mut g);
-                        }
+                    CMD_TRAY_TOGGLE => toggle_popup(state_mutex, hwnd, "tray menu"),
+                    CMD_TRAY_CLEAR => clear_conversation(hwnd, state_mutex),
+                    CMD_TRAY_CONFIG => {
+                        let dir = {
+                            let g = state_mutex.lock().unwrap();
+                            g.data_dir.clone()
+                        };
+                        let _ = load_or_create_config(&dir);
+                        shell_open(&config::config_path(&dir));
                     }
-                    CMD_TRAY_CLEAR => clear_conversation(hwnd, &mut g),
-                    CMD_TRAY_CONFIG => open_config_file(&g),
+                    CMD_TRAY_LOG => {
+                        let dir = {
+                            let g = state_mutex.lock().unwrap();
+                            g.data_dir.clone()
+                        };
+                        shell_open(&crate::log::log_path(&dir));
+                    }
                     CMD_TRAY_EXIT => {
-                        g.tray = None;
+                        crate::log::info("exit requested via tray menu");
+                        let taken = {
+                            let mut g = state_mutex.lock().unwrap();
+                            g.tray.take()
+                        };
+                        drop(taken); // NIM_DELETE, no lock held
                         PostQuitMessage(0);
                     }
                     _ => {}
@@ -452,6 +570,9 @@ mod win {
                 0
             }
             WM_PAINT => {
+                // Paint path: the renderer issues no message-dispatching
+                // calls (ValidateRect only), so holding the lock here
+                // cannot re-enter a locking handler.
                 let mut g = state_mutex.lock().unwrap();
                 if g.renderer.is_none() {
                     if let Ok(r) = Renderer::new(hwnd) {
@@ -488,13 +609,12 @@ mod win {
                     (rc.right - rc.left).max(1) as f32,
                     (rc.bottom - rc.top).max(1) as f32,
                 );
-                let mut g = state_mutex.lock().unwrap();
                 if x >= boxes.collapse_btn.left
                     && x <= boxes.collapse_btn.right
                     && y >= boxes.collapse_btn.top
                     && y <= boxes.collapse_btn.bottom
                 {
-                    hide_popup(hwnd, &mut g);
+                    do_hide(state_mutex, hwnd, "collapse button");
                     return 0;
                 }
                 if x >= boxes.send_btn.left
@@ -502,7 +622,7 @@ mod win {
                     && y >= boxes.send_btn.top
                     && y <= boxes.send_btn.bottom
                 {
-                    submit_current_input(hwnd, &mut g);
+                    submit_current_input(hwnd, state_mutex);
                     return 0;
                 }
                 if x >= boxes.input_box.left
@@ -510,15 +630,20 @@ mod win {
                     && y >= boxes.input_box.top
                     && y <= boxes.input_box.bottom
                 {
-                    g.input_focused = true;
+                    {
+                        let mut g = state_mutex.lock().unwrap();
+                        g.input_focused = true;
+                    }
                     InvalidateRect(hwnd, null_mut(), 0);
                 }
                 0
             }
             WM_MOUSEWHEEL => {
                 let delta = (((wparam >> 16) as u16) as i16) as f32 / (WHEEL_DELTA as f32);
-                let mut g = state_mutex.lock().unwrap();
-                g.scroll_offset = (g.scroll_offset - delta * 36.0).clamp(0.0, 1e6);
+                {
+                    let mut g = state_mutex.lock().unwrap();
+                    g.scroll_offset = (g.scroll_offset - delta * 36.0).clamp(0.0, 1e6);
+                }
                 InvalidateRect(hwnd, null_mut(), 0);
                 0
             }
@@ -526,26 +651,31 @@ mod win {
                 let vk = wparam as u32;
                 let ctrl = (GetKeyState(VK_CONTROL as i32) as u16) & 0x8000 != 0;
                 let shift = (GetKeyState(VK_SHIFT as i32) as u16) & 0x8000 != 0;
-                let mut g = state_mutex.lock().unwrap();
                 if vk == VK_ESCAPE as u32 {
-                    hide_popup(hwnd, &mut g);
+                    do_hide(state_mutex, hwnd, "Esc");
                     return 0;
                 }
                 if ctrl && vk == b'L' as u32 {
-                    clear_conversation(hwnd, &mut g);
+                    clear_conversation(hwnd, state_mutex);
                     return 0;
                 }
                 if vk == VK_RETURN as u32 {
                     if shift {
-                        g.input.push('\n');
+                        {
+                            let mut g = state_mutex.lock().unwrap();
+                            g.input.push('\n');
+                        }
                         InvalidateRect(hwnd, null_mut(), 0);
                     } else {
-                        submit_current_input(hwnd, &mut g);
+                        submit_current_input(hwnd, state_mutex);
                     }
                     return 0;
                 }
                 if vk == VK_BACK as u32 {
-                    g.input.pop();
+                    {
+                        let mut g = state_mutex.lock().unwrap();
+                        g.input.pop();
+                    }
                     InvalidateRect(hwnd, null_mut(), 0);
                     return 0;
                 }
@@ -557,17 +687,22 @@ mod win {
                 // WM_KEYDOWN, so skip CR/LF here to avoid double-send.
                 if ch_u32 >= 0x20 && ch_u32 != 0x7F {
                     if let Some(ch) = char::from_u32(ch_u32) {
-                        let mut g = state_mutex.lock().unwrap();
-                        g.input.push(ch);
+                        {
+                            let mut g = state_mutex.lock().unwrap();
+                            g.input.push(ch);
+                        }
                         InvalidateRect(hwnd, null_mut(), 0);
                     }
                 }
                 0
             }
             WM_SETFOCUS => {
-                let mut g = state_mutex.lock().unwrap();
+                {
+                    let mut g = state_mutex.lock().unwrap();
+                    g.input_focused = true;
+                }
+                crate::log::info("focus set");
                 KillTimer(hwnd, TIMER_HIDE_DEBOUNCE);
-                g.input_focused = true;
                 InvalidateRect(hwnd, null_mut(), 0);
                 0
             }
@@ -575,9 +710,10 @@ mod win {
                 let hide_on_blur = {
                     let mut g = state_mutex.lock().unwrap();
                     g.input_focused = false;
-                    InvalidateRect(hwnd, null_mut(), 0);
                     g.config.hide_on_focus_loss
                 };
+                crate::log::info(&format!("focus killed (hide_on_focus_loss={hide_on_blur})"));
+                InvalidateRect(hwnd, null_mut(), 0);
                 if hide_on_blur {
                     SetTimer(hwnd, TIMER_HIDE_DEBOUNCE, 120, None);
                 }
@@ -586,9 +722,12 @@ mod win {
             WM_TIMER => {
                 if wparam == TIMER_HIDE_DEBOUNCE {
                     KillTimer(hwnd, TIMER_HIDE_DEBOUNCE);
-                    let mut g = state_mutex.lock().unwrap();
-                    if IsWindowVisible(hwnd) != 0 && !g.input_focused {
-                        hide_popup(hwnd, &mut g);
+                    let focused = {
+                        let g = state_mutex.lock().unwrap();
+                        g.input_focused
+                    };
+                    if IsWindowVisible(hwnd) != 0 && !focused {
+                        do_hide(state_mutex, hwnd, "focus-loss timer");
                     }
                 }
                 0
@@ -600,19 +739,23 @@ mod win {
                 } else {
                     String::new()
                 };
-                let mut g = state_mutex.lock().unwrap();
-                g.sending = false;
-                if !reply.is_empty() {
-                    g.messages.push(ChatMessage {
-                        role: "assistant".to_string(),
-                        content: reply,
-                    });
-                    g.persist_if_enabled();
-                    g.scroll_offset = 1e6;
+                crate::log::info(&format!(
+                    "chat reply delivered to UI: len={}",
+                    reply.chars().count()
+                ));
+                {
+                    let mut g = state_mutex.lock().unwrap();
+                    g.sending = false;
+                    if !reply.is_empty() {
+                        g.messages.push(ChatMessage {
+                            role: "assistant".to_string(),
+                            content: reply,
+                        });
+                        g.persist_if_enabled();
+                        g.scroll_offset = 1e6;
+                    }
                 }
-                if let Some(tray) = &g.tray {
-                    tray.update_tooltip("ChatJimmy AI");
-                }
+                update_tray_tooltip(state_mutex, "ChatJimmy AI");
                 InvalidateRect(hwnd, null_mut(), 0);
                 0
             }
@@ -623,41 +766,49 @@ mod win {
                 } else {
                     "Unknown request error".to_string()
                 };
-                let mut g = state_mutex.lock().unwrap();
-                g.sending = false;
-                // Restore draft (packed as draft \x01\x01 error) and drop
-                // the optimistic user bubble if the draft is restored.
-                if let Some((draft, err)) = packed.split_once("\u{1}\u{1}") {
-                    if g.input.is_empty() && !draft.trim().is_empty() {
-                        g.input = draft.to_string();
-                        // Remove the failed user message so resend does not duplicate it.
-                        if let Some(last) = g.messages.last() {
-                            if last.role == "user" && last.content == draft.trim() {
-                                g.messages.pop();
-                                g.persist_if_enabled();
+                // Log ONLY the error text (never the packed draft content).
+                let err_for_log = packed
+                    .split_once("\u{1}\u{1}")
+                    .map(|(_, e)| e)
+                    .unwrap_or(&packed);
+                crate::log::error(&format!("chat error delivered to UI: {:.200}", err_for_log));
+                {
+                    let mut g = state_mutex.lock().unwrap();
+                    g.sending = false;
+                    // Restore draft (packed as draft \x01\x01 error) and drop
+                    // the optimistic user bubble if the draft is restored.
+                    if let Some((draft, err)) = packed.split_once("\u{1}\u{1}") {
+                        if g.input.is_empty() && !draft.trim().is_empty() {
+                            g.input = draft.to_string();
+                            // Remove the failed user message so resend does not duplicate it.
+                            if let Some(last) = g.messages.last() {
+                                if last.role == "user" && last.content == draft.trim() {
+                                    g.messages.pop();
+                                    g.persist_if_enabled();
+                                }
                             }
                         }
+                        g.status_msg = Some(err.to_string());
+                    } else {
+                        g.status_msg = Some(packed);
                     }
-                    g.status_msg = Some(err.to_string());
-                } else {
-                    g.status_msg = Some(packed);
                 }
-                if let Some(tray) = &g.tray {
-                    tray.update_tooltip("ChatJimmy AI");
-                }
+                update_tray_tooltip(state_mutex, "ChatJimmy AI");
                 InvalidateRect(hwnd, null_mut(), 0);
                 0
             }
             WM_CLOSE => {
-                let mut g = state_mutex.lock().unwrap();
-                hide_popup(hwnd, &mut g);
+                do_hide(state_mutex, hwnd, "WM_CLOSE");
                 0
             }
             WM_DESTROY => {
-                if let Ok(mut g) = state_mutex.lock() {
-                    g.tray = None;
-                    g.renderer = None;
-                }
+                crate::log::info("WM_DESTROY: shutting down");
+                let (taken_tray, taken_renderer) = {
+                    let mut g = state_mutex.lock().unwrap();
+                    (g.tray.take(), g.renderer.take())
+                };
+                drop(taken_tray);
+                drop(taken_renderer);
                 PostQuitMessage(0);
                 0
             }
@@ -671,6 +822,7 @@ mod win {
             .collect();
         let handle = unsafe { CreateMutexW(null_mut(), 1, name.as_ptr()) };
         if handle.is_null() {
+            crate::log::warn("single-instance mutex creation failed; continuing");
             return true;
         }
         let last_err = unsafe { GetLastError() };
@@ -678,14 +830,15 @@ mod win {
     }
 
     pub fn run() {
+        let dir = data_dir();
+        crate::log::init(&dir);
         let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|a| a == "--help" || a == "-h") {
-            println!(
-                "ChatJimmy Tray v0.1.0\nUsage:\n  chatjimmy-tray.exe                     Run tray popup client\n  chatjimmy-tray.exe --headless \"...\"    Send single prompt via CLI\n  chatjimmy-tray.exe --clean             Remove local data/ directory"
-            );
+            println!("{}", help_text());
             return;
         }
         if args.iter().any(|a| a == "--clean" || a == "--uninstall") {
+            crate::log::info("clean requested: removing local data directory");
             let _ = clean_local_data(&data_dir());
             return;
         }
@@ -707,12 +860,42 @@ mod win {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
         if !ensure_single_instance() {
+            crate::log::warn("single-instance: another instance is already running; exiting");
             return;
         }
+        crate::log::info("single-instance: primary instance");
         let state = Arc::new(Mutex::new(AppState::new()));
+        {
+            let g = state.lock().unwrap();
+            crate::log::info(&format!(
+                "startup: ChatJimmy Tray v{} exe={} data_dir={} endpoint={} model={} top_k={} save_history={} hide_on_focus_loss={} popup={}x{} log={}",
+                VERSION,
+                std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "<unknown>".to_string()),
+                g.data_dir.display(),
+                g.config.endpoint,
+                g.config.model,
+                g.config.top_k,
+                g.config.save_history,
+                g.config.hide_on_focus_loss,
+                g.config.popup_width,
+                g.config.popup_height,
+                crate::log::log_path(&g.data_dir).display(),
+            ));
+        }
         let hinstance = unsafe { GetModuleHandleW(null_mut()) };
         let class_name: Vec<u16> = "ChatJimmyTrayPopupClass\0".encode_utf16().collect();
         let win_title: Vec<u16> = "ChatJimmy AI\0".encode_utf16().collect();
+        // Embedded app icon (assets/icon.ico via winres, resource id 1).
+        // (MAKEINTRESOURCEW(IDI_APP) spelled out: an integer resource name
+        // is just the id cast to a PCWSTR pointer.)
+        let app_icon = unsafe { LoadIconW(hinstance, IDI_APP as usize as *const u16) };
+        if app_icon.is_null() {
+            crate::log::warn("app icon resource not found; continuing without it");
+        } else {
+            crate::log::info("app icon loaded from embedded resource");
+        }
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
@@ -720,12 +903,12 @@ mod win {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: null_mut(),
+            hIcon: app_icon,
             hCursor: null_mut(),
             hbrBackground: null_mut(),
             lpszMenuName: null_mut(),
             lpszClassName: class_name.as_ptr(),
-            hIconSm: null_mut(),
+            hIconSm: app_icon,
         };
         unsafe { RegisterClassExW(&wc) };
         let (w, h) = {
@@ -750,25 +933,35 @@ mod win {
             )
         };
         if hwnd.is_null() {
+            crate::log::error(&format!(
+                "window creation failed: GetLastError={}",
+                unsafe { GetLastError() }
+            ));
             unsafe {
                 let _ = Arc::from_raw(arc_raw);
             }
             return;
         }
+        crate::log::info("window created");
         let taskbar_msg = unsafe {
             let s: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
             RegisterWindowMessageW(s.as_ptr())
         };
-        if let Ok(mut g) = state.lock() {
-            g.taskbar_created_msg = taskbar_msg;
-            if let Ok(tray) = TrayIcon::new(hwnd, 1) {
-                g.tray = Some(tray);
-            }
-        }
         {
             let mut g = state.lock().unwrap();
-            show_popup(hwnd, &mut g);
+            g.taskbar_created_msg = taskbar_msg;
         }
+        // Create the tray icon WITHOUT the lock held (Shell_NotifyIconW),
+        // then store it.
+        match TrayIcon::new(hwnd, 1) {
+            Ok(tray) => {
+                crate::log::info("tray NIM_ADD: ok");
+                let mut g = state.lock().unwrap();
+                g.tray = Some(tray);
+            }
+            Err(e) => crate::log::error(&format!("tray NIM_ADD failed: {e}")),
+        }
+        do_show(&state, hwnd, "launch");
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         unsafe {
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -777,6 +970,7 @@ mod win {
             }
             let _ = Arc::from_raw(arc_raw);
         }
+        crate::log::info("clean exit");
     }
 }
 

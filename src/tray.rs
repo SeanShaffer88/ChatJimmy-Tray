@@ -19,6 +19,7 @@ pub const CMD_TRAY_TOGGLE: usize = 2001;
 pub const CMD_TRAY_CLEAR: usize = 2002;
 pub const CMD_TRAY_CONFIG: usize = 2003;
 pub const CMD_TRAY_EXIT: usize = 2004;
+pub const CMD_TRAY_LOG: usize = 2005;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -70,6 +71,7 @@ impl TrayIcon {
             append_item(menu, CMD_TRAY_TOGGLE, "Show / Hide ChatJimmy");
             append_item(menu, CMD_TRAY_CLEAR, "Clear Chat  (Ctrl+L)");
             append_item(menu, CMD_TRAY_CONFIG, "Open config.toml");
+            append_item(menu, CMD_TRAY_LOG, "Open Log File");
             AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
             append_item(menu, CMD_TRAY_EXIT, "Exit");
             SetForegroundWindow(self.hwnd);
@@ -224,6 +226,43 @@ pub fn is_tray_click_toggle(wparam: WPARAM, lparam: LPARAM) -> bool {
 
 pub fn is_tray_right_click(lparam: LPARAM) -> bool {
     decode_tray_lparam(lparam) == WM_RBUTTONUP
+}
+
+/// Human-readable name for a decoded tray-callback mouse message (logging).
+pub fn mouse_msg_name(msg: u32) -> &'static str {
+    match msg {
+        0x0200 => "WM_MOUSEMOVE",
+        0x0201 => "WM_LBUTTONDOWN",
+        0x0202 => "WM_LBUTTONUP",
+        0x0203 => "WM_LBUTTONDBLCLK",
+        0x0204 => "WM_RBUTTONDOWN",
+        0x0205 => "WM_RBUTTONUP",
+        0x0206 => "WM_RBUTTONDBLCLK",
+        0x0207 => "WM_MBUTTONDOWN",
+        0x0208 => "WM_MBUTTONUP",
+        0x007B => "WM_CONTEXTMENU",
+        0x0400 => "NIN_SELECT",
+        0x0401 => "NIN_KEYSELECT",
+        0x0402 => "NIN_BALLOONSHOW",
+        0x0403 => "NIN_BALLOONHIDE",
+        0x0404 => "NIN_BALLOONTIMEOUT",
+        0x0405 => "NIN_BALLOONUSERCLICK",
+        0x0406 => "NIN_POPUPOPEN",
+        0x0407 => "NIN_POPUPCLOSE",
+        _ => "unknown",
+    }
+}
+
+/// Human-readable name for a tray menu command id (logging).
+pub fn command_name(cmd: usize) -> &'static str {
+    match cmd {
+        CMD_TRAY_TOGGLE => "Show / Hide",
+        CMD_TRAY_CLEAR => "Clear Chat",
+        CMD_TRAY_CONFIG => "Open Config",
+        CMD_TRAY_LOG => "Open Log File",
+        CMD_TRAY_EXIT => "Exit",
+        _ => "unknown",
+    }
 }
 
 // SAFETY: TrayIcon is only used on the UI thread behind a Mutex.

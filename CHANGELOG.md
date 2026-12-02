@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 — 2026-12-01
+
+* **Fixed: tray icon appeared but the app was frozen (field report).** Root cause: the UI thread held the app-state mutex across Win32 calls that synchronously re-enter the window procedure (`ShowWindow`/`SetFocus` at launch, `TrackPopupMenu` for the tray menu), whose handlers tried to lock the same non-reentrant mutex — a self-deadlock. All handlers now follow a strict lock discipline: lock briefly, update plain state, drop the lock, then make Win32 calls. The tray icon, popup toggle, and context menu work again.
+* **Added: diagnostic log file.** Everything important is logged with timestamps to `data\chatjimmy.log` next to the executable (startup/config, tray registration, every tray callback and menu command, popup show/hide with reason, focus changes, chat send/reply lengths — never message content). The file rotates to `chatjimmy.log.old` past 512 KB. Local only, no telemetry. New tray menu item: `Open Log File`. If something misbehaves, attach this file to the report.
+* **Added: application icon.** The exe now carries a charcoal/crimson `J` icon (same artwork as the tray icon) for Explorer, the taskbar, and Alt-Tab, and the window class uses it too.
+
 ## 0.1.0 — 2026-12-01
 
 * Initial release: minimalist charcoal-and-crimson Windows tray client for chatjimmy.ai.
