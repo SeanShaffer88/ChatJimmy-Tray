@@ -19,10 +19,41 @@ fn help_text() -> String {
          Usage:\n  \
            chatjimmy-tray.exe                     Run tray popup client\n  \
            chatjimmy-tray.exe --headless \"...\"    Send single prompt via CLI\n  \
+           chatjimmy-tray.exe --set-autostart on|off       Start with Windows (HKCU Run key)\n  \
+           chatjimmy-tray.exe --set-start-minimized on|off Start minimized in the tray\n  \
            chatjimmy-tray.exe --clean             Remove local data/ directory\n\
+         The two --set-* flags only change settings (no GUI, no single-instance\n\
+         lock) and may be combined in one invocation; each prints its result.\n\
          Log file (local only, no telemetry): {}",
         log::log_path(&data_dir()).display()
     )
+}
+
+/// v0.1.8: value following a `--set-*` flag, if the flag is present.
+fn settings_flag_value(args: &[String], flag: &str) -> Option<Option<String>> {
+    args.iter()
+        .position(|a| a == flag)
+        .map(|pos| args.get(pos + 1).cloned())
+}
+
+/// Parse an `on|off` settings value; None = invalid.
+fn parse_on_off(raw: &str) -> Option<bool> {
+    match raw {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Apply `start_minimized` to the config in the app's data dir and
+/// return the resulting state. Touches only the config file — no GUI,
+/// no single-instance lock — so the installer can call it directly.
+fn apply_start_minimized(on: bool) -> Result<bool, String> {
+    let dir = data_dir();
+    let mut cfg = load_or_create_config(&dir);
+    cfg.start_minimized = on;
+    config::save_config(&dir, &cfg).map_err(|e| format!("saving config failed: {e}"))?;
+    Ok(cfg.start_minimized)
 }
 
 #[cfg(not(windows))]
@@ -31,6 +62,39 @@ fn main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{}", help_text());
         return;
+    }
+    if args
+        .iter()
+        .any(|a| a == "--set-autostart" || a == "--set-start-minimized")
+    {
+        // Settings-only invocation (v0.1.8). Autostart lives in the
+        // Windows registry and cannot be applied on this platform.
+        if args.iter().any(|a| a == "--set-autostart") {
+            eprintln!("--set-autostart is only supported on Windows");
+            std::process::exit(2);
+        }
+        match settings_flag_value(&args, "--set-start-minimized") {
+            Some(Some(raw)) => match parse_on_off(&raw) {
+                Some(on) => match apply_start_minimized(on) {
+                    Ok(state) => {
+                        println!("start_minimized={}", if state { "on" } else { "off" });
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                },
+                None => {
+                    eprintln!("--set-start-minimized expects on|off");
+                    std::process::exit(2);
+                }
+            },
+            _ => {
+                eprintln!("--set-start-minimized expects on|off");
+                std::process::exit(2);
+            }
+        }
     }
     if args.iter().any(|a| a == "--clean" || a == "--uninstall") {
         let _ = clean_local_data(&data_dir());
@@ -84,18 +148,19 @@ fn run_headless_prompt(prompt: &str) -> i32 {
 #[cfg(windows)]
 mod win {
     use super::*;
-    use config::{load_history, save_history, AppConfig};
+    use config::{load_history, save_config, save_history, AppConfig};
     use renderer::{compute_hitboxes, Renderer};
     use std::path::{Path, PathBuf};
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tray::{
-        is_tray_click_toggle, is_tray_right_click, TrayIcon, CMD_TRAY_CLEAR, CMD_TRAY_CONFIG,
-        CMD_TRAY_EXIT, CMD_TRAY_LOG, CMD_TRAY_TOGGLE, WM_TRAYICON,
+        is_tray_click_toggle, is_tray_right_click, TrayIcon, CMD_TRAY_AUTOSTART, CMD_TRAY_CLEAR,
+        CMD_TRAY_CONFIG, CMD_TRAY_EXIT, CMD_TRAY_LOG, CMD_TRAY_START_MIN, CMD_TRAY_TOGGLE,
+        WM_TRAYICON,
     };
     use windows_sys::Win32::Foundation::{
-        GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+        GetLastError, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -108,6 +173,10 @@ mod win {
         SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+    };
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
@@ -140,6 +209,8 @@ mod win {
     pub const WM_LLKEY: u32 = WM_APP + 0x42;
     const TIMER_HIDE_DEBOUNCE: usize = 1;
     const TIMER_CARET: usize = 2;
+    /// v0.1.8: delayed LL-hook fallback drain (see the WM_LLKEY arm).
+    const TIMER_LLFALLBACK: usize = 3;
     /// WM_MOUSELEAVE (0x02A3). The named const lives under the
     /// Win32_UI_Controls feature in windows-sys 0.59, which this crate
     /// does not enable; spelled out to avoid a feature addition for a
@@ -223,9 +294,12 @@ mod win {
     /// keystrokes can fail to reach the popup's message queue while the
     /// popup provably holds foreground + keyboard focus, so this hook
     /// observes physical key presses at the lowest level and posts them
-    /// to the popup as WM_LLKEY; the WM_LLKEY handler dedupes against
-    /// real WM_KEYDOWN deliveries and synthesizes input only when the
-    /// normal path demonstrably did not fire.
+    /// to the popup as WM_LLKEY. Since v0.1.8 the fallback is DELAYED:
+    /// WM_LLKEY only queues the press, and a ~60 ms timer drain
+    /// synthesizes input solely for presses the normal path did not
+    /// deliver in the meantime (the hook fires before the real key is
+    /// even posted to the queue, so checking immediately — the v0.1.7
+    /// design — doubled every key in the field).
     ///
     /// LL hooks must return fast: no logging, no file IO, no locks —
     /// just the foreground/visibility gate and a PostMessageW.
@@ -272,6 +346,105 @@ mod win {
         }
     }
 
+    // ---- v0.1.8: autostart (HKCU Run value, read live — never a
+    // config field) ----
+
+    const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const RUN_VALUE_NAME: &str = "ChatJimmy Tray";
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// True when the "ChatJimmy Tray" Run value exists for this user.
+    fn autostart_enabled() -> bool {
+        unsafe {
+            let subkey = wide_z(RUN_KEY_PATH);
+            let value = wide_z(RUN_VALUE_NAME);
+            let mut hkey: HKEY = null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            ) != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let mut cb: u32 = 0;
+            let rc = RegQueryValueExW(
+                hkey,
+                value.as_ptr(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut cb,
+            );
+            RegCloseKey(hkey);
+            rc == ERROR_SUCCESS && cb > 0
+        }
+    }
+
+    /// Create or delete the Run value. When enabling, the value is the
+    /// quoted path of the currently running exe.
+    fn set_autostart(on: bool) -> Result<(), String> {
+        let result = unsafe {
+            let subkey = wide_z(RUN_KEY_PATH);
+            let value = wide_z(RUN_VALUE_NAME);
+            let mut hkey: HKEY = null_mut();
+            let rc = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            );
+            if rc != ERROR_SUCCESS {
+                Err(format!("RegOpenKeyExW(Run) failed: error {rc}"))
+            } else {
+                let inner = if on {
+                    match std::env::current_exe() {
+                        Ok(exe) => {
+                            let quoted = wide_z(&format!("\"{}\"", exe.display()));
+                            let rc = RegSetValueExW(
+                                hkey,
+                                value.as_ptr(),
+                                0,
+                                REG_SZ,
+                                quoted.as_ptr() as *const u8,
+                                (quoted.len() * std::mem::size_of::<u16>()) as u32,
+                            );
+                            if rc == ERROR_SUCCESS {
+                                Ok(())
+                            } else {
+                                Err(format!("RegSetValueExW(Run) failed: error {rc}"))
+                            }
+                        }
+                        Err(e) => Err(format!("current_exe failed: {e}")),
+                    }
+                } else {
+                    let rc = RegDeleteValueW(hkey, value.as_ptr());
+                    // ERROR_FILE_NOT_FOUND (2): already off — not an error.
+                    if rc == ERROR_SUCCESS || rc == 2 {
+                        Ok(())
+                    } else {
+                        Err(format!("RegDeleteValueW(Run) failed: error {rc}"))
+                    }
+                };
+                RegCloseKey(hkey);
+                inner
+            }
+        };
+        if result.is_ok() {
+            crate::log::info(&format!(
+                "autostart: {}",
+                if on { "enabled" } else { "disabled" }
+            ));
+        }
+        result
+    }
+
     /// Best-effort unhook before exit.
     fn uninstall_ll_keyboard_hook() {
         let hook_raw = LL_HOOK.swap(0, Ordering::SeqCst);
@@ -292,6 +465,17 @@ mod win {
     // (Shell_NotifyIconW and InvalidateRect do not dispatch messages to
     // this window; brief use under a short lock is safe where noted.)
 
+    /// v0.1.8: a key press observed by the LL hook, waiting out the
+    /// delayed-fallback window (see the WM_LLKEY / TIMER_LLFALLBACK
+    /// arms). `at` is when the hook posted it; the drain compares it
+    /// against `recent_real_keys` timestamps.
+    struct PendingLlKey {
+        vk: u32,
+        scan: u32,
+        ext: bool,
+        at: std::time::Instant,
+    }
+
     pub struct AppState {
         data_dir: PathBuf,
         config: AppConfig,
@@ -301,9 +485,13 @@ mod win {
         status_msg: Option<String>,
         scroll_offset: f32,
         input_focused: bool,
-        /// v0.1.7 LL-hook dedupe: (vk, when) of the most recent real
-        /// WM_KEYDOWN the normal path delivered.
-        last_real_key: Option<(u32, std::time::Instant)>,
+        /// v0.1.8 LL-hook fallback queue: presses the hook observed,
+        /// drained by TIMER_LLFALLBACK ~60 ms later.
+        pending_ll: Vec<PendingLlKey>,
+        /// v0.1.8: (vk, when) of real WM_KEYDOWN deliveries from the
+        /// normal path, pruned to the last 500 ms. The delayed drain
+        /// skips any pending press the normal path demonstrably got.
+        recent_real_keys: Vec<(u32, std::time::Instant)>,
         /// v0.1.7 pointer feedback: hovered element (renderer::HOVER_*).
         hover: u8,
         /// v0.1.7: Send is visually pressed between LBUTTONDOWN/UP.
@@ -333,7 +521,8 @@ mod win {
                 status_msg: None,
                 scroll_offset: 0.0,
                 input_focused: true,
-                last_real_key: None,
+                pending_ll: Vec::new(),
+                recent_real_keys: Vec::new(),
                 hover: renderer::HOVER_NONE,
                 pressed_send: false,
                 caret_on: true,
@@ -566,14 +755,26 @@ mod win {
         unsafe { InvalidateRect(hwnd, null_mut(), 0) };
     }
 
-    /// v0.1.7 fallback input path for WM_LLKEY: replicates the
+    /// Fallback input path for LL-hook presses: replicates the
     /// WM_KEYDOWN effects for a key the LL hook saw but the normal
     /// message path never delivered. Exists because field logs proved
     /// keystrokes can fail to reach the queue while the popup holds
-    /// focus; the WM_LLKEY handler's 120 ms dedupe against real
-    /// WM_KEYDOWN deliveries prevents double input when the normal
-    /// path works.
-    fn apply_llkey_fallback(hwnd: HWND, state_mutex: &Mutex<AppState>, vk: u32, scan_code: u32) {
+    /// focus. Called ONLY from the TIMER_LLFALLBACK drain (v0.1.8),
+    /// which first confirms — ~60 ms after the press — that no real
+    /// WM_KEYDOWN for the same press arrived in the meantime; the
+    /// v0.1.7 design checked at WM_LLKEY time, but the hook fires
+    /// before the real key is even posted, so the check raced the
+    /// queue and every key was delivered twice in the field.
+    fn synthesize_ll_key(
+        hwnd: HWND,
+        state_mutex: &Mutex<AppState>,
+        vk: u32,
+        scan_code: u32,
+        extended: bool,
+    ) {
+        crate::log::info(&format!(
+            "llkey fallback: synthesizing vk=0x{vk:02X} extended={extended}"
+        ));
         if vk == VK_ESCAPE as u32 {
             do_hide(state_mutex, hwnd, "Esc (llkey fallback)");
             return;
@@ -769,7 +970,14 @@ mod win {
                         g.tray.take()
                     };
                     if let Some(tray) = taken {
-                        tray.show_context_menu();
+                        // v0.1.8: menu toggles show LIVE state —
+                        // autostart from the registry, start_minimized
+                        // from the config.
+                        let start_min = {
+                            let g = state_mutex.lock().unwrap();
+                            g.config.start_minimized
+                        };
+                        tray.show_context_menu(autostart_enabled(), start_min);
                         let mut g = state_mutex.lock().unwrap();
                         if g.tray.is_none() {
                             g.tray = Some(tray);
@@ -801,6 +1009,28 @@ mod win {
                             g.data_dir.clone()
                         };
                         shell_open(&crate::log::log_path(&dir));
+                    }
+                    CMD_TRAY_AUTOSTART => {
+                        // v0.1.8: toggle the HKCU Run value (read live).
+                        let target = !autostart_enabled();
+                        if let Err(e) = set_autostart(target) {
+                            crate::log::error(&format!("autostart toggle failed: {e}"));
+                        }
+                    }
+                    CMD_TRAY_START_MIN => {
+                        // v0.1.8: toggle + persist the config flag.
+                        let now_on = {
+                            let mut g = state_mutex.lock().unwrap();
+                            g.config.start_minimized = !g.config.start_minimized;
+                            if let Err(e) = save_config(&g.data_dir, &g.config) {
+                                crate::log::error(&format!("start_minimized save failed: {e}"));
+                            }
+                            g.config.start_minimized
+                        };
+                        crate::log::info(&format!(
+                            "start_minimized: {}",
+                            if now_on { "enabled" } else { "disabled" }
+                        ));
                     }
                     CMD_TRAY_EXIT => {
                         crate::log::info("exit requested via tray menu");
@@ -1068,11 +1298,16 @@ mod win {
                 let vk = wparam as u32;
                 // v0.1.5 diagnostic: every keydown, vk code only.
                 crate::log::info(&format!("keydown vk=0x{vk:02X}"));
-                // v0.1.7: record for the WM_LLKEY dedupe — proof the
-                // normal path delivered this key.
+                // v0.1.8: record for the delayed-fallback drain —
+                // proof the normal path delivered this press. Pruned
+                // to the last 500 ms so the vec stays tiny.
                 {
                     let mut g = state_mutex.lock().unwrap();
-                    g.last_real_key = Some((vk, std::time::Instant::now()));
+                    let now = std::time::Instant::now();
+                    g.recent_real_keys.retain(|(_, t)| {
+                        now.duration_since(*t) <= std::time::Duration::from_millis(500)
+                    });
+                    g.recent_real_keys.push((vk, now));
                 }
                 let ctrl = (GetKeyState(VK_CONTROL as i32) as u16) & 0x8000 != 0;
                 let shift = (GetKeyState(VK_SHIFT as i32) as u16) & 0x8000 != 0;
@@ -1107,28 +1342,34 @@ mod win {
                 0
             }
             WM_LLKEY => {
-                // v0.1.7: a physical key press observed by the LL hook
-                // while the popup held the foreground. If the normal
-                // path delivered the same vk within the last 120 ms it
-                // already handled the key — do nothing. Otherwise the
-                // keystroke never reached this queue (the field-proven
-                // failure), so synthesize its effect here.
+                // v0.1.8: a physical key press observed by the LL hook
+                // while the popup held the foreground. Do NOT decide
+                // here: the hook fires BEFORE the real key is even
+                // posted to this queue, so the matching WM_KEYDOWN
+                // usually has not been dispatched yet (the v0.1.7
+                // check raced it and doubled every key in the field).
+                // Queue the press and let TIMER_LLFALLBACK decide
+                // ~60 ms later, when delivery — or its absence — is a
+                // fact instead of a race.
                 let vk = wparam as u32;
                 let packed = lparam as u32;
                 let scan_code = packed & 0xFF;
                 let extended = ((packed >> 24) & 0x01) != 0;
-                let recent = {
-                    let g = state_mutex.lock().unwrap();
-                    matches!(g.last_real_key, Some((k, t)) if k == vk
-                        && t.elapsed() <= std::time::Duration::from_millis(120))
-                };
                 crate::log::info(&format!(
-                    "llkey: vk=0x{vk:02X} extended={extended} real_keydown_recent={recent}"
+                    "llkey: vk=0x{vk:02X} extended={extended} (queued for delayed fallback check)"
                 ));
-                if !recent {
-                    crate::log::info(&format!("llkey fallback: synthesizing vk=0x{vk:02X}"));
-                    apply_llkey_fallback(hwnd, state_mutex, vk, scan_code);
+                {
+                    let mut g = state_mutex.lock().unwrap();
+                    g.pending_ll.push(PendingLlKey {
+                        vk,
+                        scan: scan_code,
+                        ext: extended,
+                        at: std::time::Instant::now(),
+                    });
                 }
+                // Re-arming an existing timer id just resets it; the
+                // drain runs ~60 ms after the LAST queued press.
+                SetTimer(hwnd, TIMER_LLFALLBACK, 60, None);
                 0
             }
             WM_CHAR => {
@@ -1206,6 +1447,41 @@ mod win {
                     if toggled {
                         InvalidateRect(hwnd, null_mut(), 0);
                     }
+                } else if wparam == TIMER_LLFALLBACK {
+                    // v0.1.8: delayed LL-hook fallback drain. Runs
+                    // ~60 ms after the last queued press — by then the
+                    // real WM_KEYDOWN for a delivered press has been
+                    // dispatched and recorded, so the delivered check
+                    // below is a fact, not the v0.1.7 race. Presses the
+                    // normal path got are skipped silently (logging
+                    // each would flood); the rest are synthesized.
+                    KillTimer(hwnd, TIMER_LLFALLBACK);
+                    let (pending, recent) = {
+                        let mut g = state_mutex.lock().unwrap();
+                        let pending = std::mem::take(&mut g.pending_ll);
+                        let now = std::time::Instant::now();
+                        g.recent_real_keys.retain(|(_, t)| {
+                            now.duration_since(*t) <= std::time::Duration::from_millis(500)
+                        });
+                        (pending, g.recent_real_keys.clone())
+                    };
+                    if !pending.is_empty() && IsWindowVisible(hwnd) != 0 {
+                        for entry in pending {
+                            let delivered =
+                                recent.iter().any(|(k, t)| *k == entry.vk && *t >= entry.at);
+                            if !delivered {
+                                synthesize_ll_key(
+                                    hwnd,
+                                    state_mutex,
+                                    entry.vk,
+                                    entry.scan,
+                                    entry.ext,
+                                );
+                            }
+                        }
+                    }
+                    // If the popup hid in the meantime, the taken
+                    // entries are simply dropped (cleared above).
                 }
                 0
             }
@@ -1318,6 +1594,57 @@ mod win {
             crate::log::info("clean requested: removing local data directory");
             let _ = clean_local_data(&data_dir());
             return;
+        }
+        if args
+            .iter()
+            .any(|a| a == "--set-autostart" || a == "--set-start-minimized")
+        {
+            // v0.1.8: settings-only invocation. Handled BEFORE the
+            // crash handlers and the single-instance mutex: these flags
+            // only touch the registry + the config file, so the NSIS
+            // installer can apply its options page by running the
+            // freshly installed exe even while another instance runs.
+            let mut exit_code = 0;
+            if let Some(raw) = settings_flag_value(&args, "--set-autostart") {
+                match raw.as_deref().and_then(parse_on_off) {
+                    Some(on) => match set_autostart(on) {
+                        Ok(()) => println!(
+                            "autostart={}",
+                            if autostart_enabled() { "on" } else { "off" }
+                        ),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            exit_code = 1;
+                        }
+                    },
+                    None => {
+                        eprintln!("--set-autostart expects on|off");
+                        exit_code = 2;
+                    }
+                }
+            }
+            if let Some(raw) = settings_flag_value(&args, "--set-start-minimized") {
+                match raw.as_deref().and_then(parse_on_off) {
+                    Some(on) => match apply_start_minimized(on) {
+                        Ok(state) => {
+                            crate::log::info(&format!(
+                                "start_minimized: {} (via CLI)",
+                                if state { "enabled" } else { "disabled" }
+                            ));
+                            println!("start_minimized={}", if state { "on" } else { "off" });
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            exit_code = 1;
+                        }
+                    },
+                    None => {
+                        eprintln!("--set-start-minimized expects on|off");
+                        exit_code = 2;
+                    }
+                }
+            }
+            std::process::exit(exit_code);
         }
         if let Some(pos) = args.iter().position(|a| a == "--headless" || a == "-p") {
             let prompt = args.get(pos + 1).cloned().unwrap_or_else(|| {
@@ -1445,7 +1772,16 @@ mod win {
         // v0.1.7: LL keyboard hook — diagnostic + fallback input for
         // keystrokes that never reach this queue (see ll_keyboard_proc).
         install_ll_keyboard_hook(hwnd);
-        do_show(&state, hwnd, "launch");
+        // v0.1.8: start_minimized — stay in the tray at launch.
+        let start_minimized = {
+            let g = state.lock().unwrap();
+            g.config.start_minimized
+        };
+        if start_minimized {
+            crate::log::info("startup: start_minimized=true, staying in tray");
+        } else {
+            do_show(&state, hwnd, "launch");
+        }
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         unsafe {
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -1476,6 +1812,8 @@ fn main() {
             || a == "-p"
             || a == "--clean"
             || a == "--uninstall"
+            || a == "--set-autostart"
+            || a == "--set-start-minimized"
     });
     if needs_console {
         unsafe {

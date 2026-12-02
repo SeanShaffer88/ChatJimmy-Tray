@@ -9,8 +9,8 @@ $distDir = Join-Path $rootDir "dist"
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
 $exePath = Join-Path $rootDir "target\x86_64-pc-windows-msvc\release\chatjimmy-tray.exe"
-$zipPath = Join-Path $distDir "ChatJimmyTray-v0.1.7-x64-Portable.zip"
-$setupPath = Join-Path $distDir "ChatJimmyTray-v0.1.7-x64-Setup.exe"
+$zipPath = Join-Path $distDir "ChatJimmyTray-v0.1.8-x64-Portable.zip"
+$setupPath = Join-Path $distDir "ChatJimmyTray-v0.1.8-x64-Setup.exe"
 
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path $exePath -DestinationPath $zipPath
@@ -26,15 +26,16 @@ if (-not $makensis) {
     }
 }
 $nsiPath = Join-Path $rootDir "installer\ChatJimmyTray-Setup.nsi"
-& $makensis.Source "/DEXE_SRC=$exePath" "/DOUT_FILE=$setupPath" $nsiPath
+$iconPath = Join-Path $rootDir "assets\icon.ico"
+& $makensis.Source "/DEXE_SRC=$exePath" "/DOUT_FILE=$setupPath" "/DICON_SRC=$iconPath" $nsiPath
 if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
 
 $setupHash = (Get-FileHash -Algorithm SHA256 $setupPath).Hash.ToLowerInvariant()
 $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
 $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
 @(
-    "$setupHash  ChatJimmyTray-v0.1.7-x64-Setup.exe"
-    "$zipHash  ChatJimmyTray-v0.1.7-x64-Portable.zip"
+    "$setupHash  ChatJimmyTray-v0.1.8-x64-Setup.exe"
+    "$zipHash  ChatJimmyTray-v0.1.8-x64-Portable.zip"
 ) | Set-Content -Path $sumsPath -Encoding ASCII
 
 Write-Host "Built and packaged: $setupPath"

@@ -12,6 +12,11 @@ pub struct AppConfig {
     pub top_k: u32,
     pub save_history: bool,
     pub hide_on_focus_loss: bool,
+    /// v0.1.8: start in the tray without showing the popup at launch.
+    /// `#[serde(default)]` so config files written before this field
+    /// existed still parse instead of resetting to defaults.
+    #[serde(default)]
+    pub start_minimized: bool,
     pub popup_width: i32,
     pub popup_height: i32,
 }
@@ -25,6 +30,7 @@ impl Default for AppConfig {
             top_k: 8,
             save_history: false,
             hide_on_focus_loss: true,
+            start_minimized: false,
             popup_width: 390,
             popup_height: 520,
         }
@@ -65,6 +71,16 @@ pub fn load_or_create_config(dir: &Path) -> AppConfig {
         let _ = write_atomic(&path, encoded.as_bytes());
     }
     cfg
+}
+
+/// Persist the config (atomic write, same as the create path). Used by
+/// the tray-menu toggles and the --set-start-minimized CLI.
+pub fn save_config(dir: &Path, cfg: &AppConfig) -> std::io::Result<()> {
+    let _ = fs::create_dir_all(dir);
+    match toml::to_string_pretty(cfg) {
+        Ok(encoded) => write_atomic(&config_path(dir), encoded.as_bytes()),
+        Err(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+    }
 }
 
 #[allow(dead_code)]

@@ -1,6 +1,6 @@
 [package]
 name = "chatjimmy-tray"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "Minimalist charcoal-and-crimson Windows tray client for chatjimmy.ai"
 
@@ -22,6 +22,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Kernel",
     "Win32_System_SystemInformation",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

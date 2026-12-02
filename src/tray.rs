@@ -10,8 +10,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    SetForegroundWindow, TrackPopupMenu, HICON, HMENU, ICONINFO, MF_SEPARATOR, MF_STRING,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_RBUTTONUP,
+    SetForegroundWindow, TrackPopupMenu, HICON, HMENU, ICONINFO, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_LBUTTONUP,
+    WM_RBUTTONUP,
 };
 
 pub const WM_TRAYICON: u32 = 0x0400 + 50;
@@ -20,6 +21,8 @@ pub const CMD_TRAY_CLEAR: usize = 2002;
 pub const CMD_TRAY_CONFIG: usize = 2003;
 pub const CMD_TRAY_EXIT: usize = 2004;
 pub const CMD_TRAY_LOG: usize = 2005;
+pub const CMD_TRAY_AUTOSTART: usize = 2006;
+pub const CMD_TRAY_START_MIN: usize = 2007;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -58,7 +61,10 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(&self) {
+    /// The menu is rebuilt on every open, so the v0.1.8 toggle items
+    /// are checked from the LIVE state passed in (autostart = the HKCU
+    /// Run value, start_minimized = the config flag).
+    pub fn show_context_menu(&self, autostart_on: bool, start_minimized_on: bool) {
         let mut pt = POINT { x: 0, y: 0 };
         unsafe {
             GetCursorPos(&mut pt);
@@ -72,6 +78,14 @@ impl TrayIcon {
             append_item(menu, CMD_TRAY_CLEAR, "Clear Chat  (Ctrl+L)");
             append_item(menu, CMD_TRAY_CONFIG, "Open config.toml");
             append_item(menu, CMD_TRAY_LOG, "Open Log File");
+            AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
+            append_check_item(menu, CMD_TRAY_AUTOSTART, "Start with Windows", autostart_on);
+            append_check_item(
+                menu,
+                CMD_TRAY_START_MIN,
+                "Start minimized",
+                start_minimized_on,
+            );
             AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
             append_item(menu, CMD_TRAY_EXIT, "Exit");
             SetForegroundWindow(self.hwnd);
@@ -113,6 +127,14 @@ fn append_item(menu: HMENU, id: usize, text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         AppendMenuW(menu, MF_STRING, id, wide.as_ptr());
+    }
+}
+
+fn append_check_item(menu: HMENU, id: usize, text: &str, checked: bool) {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+    unsafe {
+        AppendMenuW(menu, flags, id, wide.as_ptr());
     }
 }
 
@@ -260,6 +282,8 @@ pub fn command_name(cmd: usize) -> &'static str {
         CMD_TRAY_CLEAR => "Clear Chat",
         CMD_TRAY_CONFIG => "Open Config",
         CMD_TRAY_LOG => "Open Log File",
+        CMD_TRAY_AUTOSTART => "Start with Windows",
+        CMD_TRAY_START_MIN => "Start minimized",
         CMD_TRAY_EXIT => "Exit",
         _ => "unknown",
     }

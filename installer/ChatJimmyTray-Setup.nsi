@@ -6,9 +6,19 @@
 Unicode true
 SetCompressor /SOLID lzma
 
+!include "nsDialogs.nsh"
+
 !ifndef VERSION
-  !define VERSION "0.1.7"
+  !define VERSION "0.1.8"
 !endif
+
+; App icon for the installer AND uninstaller executables themselves.
+; Pass /DICON_SRC=<full path to icon.ico> at build time if needed.
+!ifndef ICON_SRC
+  !define ICON_SRC "..\assets\icon.ico"
+!endif
+Icon "${ICON_SRC}"
+UninstallIcon "${ICON_SRC}"
 
 ; Source exe: pass /DEXE_SRC=<full path to chatjimmy-tray.exe> at build time.
 ; Default matches the Windows/MSVC release route used by scripts/build-release.ps1.
@@ -29,18 +39,48 @@ RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
 
-VIProductVersion "0.1.7.0"
+VIProductVersion "0.1.8.0"
 VIAddVersionKey "ProductName" "ChatJimmy Tray"
 VIAddVersionKey "FileDescription" "ChatJimmy Tray Setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "MIT License"
 
+; Startup-options page state (checkbox handles + 0/1 results).
+Var OptAutostartChk
+Var OptStartMinChk
+Var OptAutostart
+Var OptStartMin
+
 Page directory
+PageEx custom
+  PageCallbacks StartupOptionsCreate StartupOptionsLeave
+  Caption " Startup options"
+PageExEnd
 Page instfiles
 
 UninstPage uninstConfirm
 UninstPage instfiles
+
+Function StartupOptionsCreate
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 24u "Optional: how ChatJimmy Tray starts. Leave both unchecked to keep things as they are — you can change these any time from the tray icon menu (Start with Windows / Start minimized)."
+  Pop $0
+  ${NSD_CreateCheckbox} 0 30u 100% 12u "Start ChatJimmy Tray when I sign in to Windows"
+  Pop $OptAutostartChk
+  ${NSD_CreateCheckbox} 0 48u 100% 12u "Start minimized in the system tray"
+  Pop $OptStartMinChk
+  nsDialogs::Show
+FunctionEnd
+
+Function StartupOptionsLeave
+  ${NSD_GetState} $OptAutostartChk $OptAutostart
+  ${NSD_GetState} $OptStartMinChk $OptStartMin
+FunctionEnd
 
 Section "ChatJimmy Tray" SecMain
   SetOutPath "$INSTDIR"
@@ -59,6 +99,18 @@ Section "ChatJimmy Tray" SecMain
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ChatJimmyTray" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ChatJimmyTray" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ChatJimmyTray" "NoRepair" 1
+
+  ; Startup options from the options page. Only CHECKED options are
+  ; applied — unchecked ones change nothing, so upgrades keep the
+  ; user's existing settings. Applied by the app's own CLI (the
+  ; settings flags touch only the registry / config file and never
+  ; start the GUI), so no config-format logic lives in this script.
+  ${If} $OptAutostart == 1
+    ExecWait '"$INSTDIR\chatjimmy-tray.exe" --set-autostart on'
+  ${EndIf}
+  ${If} $OptStartMin == 1
+    ExecWait '"$INSTDIR\chatjimmy-tray.exe" --set-start-minimized on'
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"
@@ -69,6 +121,10 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\ChatJimmy Tray"
 
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ChatJimmyTray"
+
+  ; Remove the autostart entry if the user enabled one (the Run value
+  ; is not part of the preserved data\ folder).
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ChatJimmy Tray"
 
   ; NOTE: $INSTDIR\data\ is intentionally left in place — it holds the
   ; user's config.toml and optional history.json. RMDir only succeeds if
