@@ -550,13 +550,35 @@ impl Renderer {
                 bottom: boxes.input_box.bottom - 6.0,
             };
             if input_text.is_empty() {
-                draw_text(
-                    rt,
-                    "Type a message...",
-                    self.fmt_btn,
-                    &input_inner,
-                    brush_muted,
-                );
+                if input_focused {
+                    // v0.1.6: visible caret in the empty focused state,
+                    // so clicking into the box has visible feedback (in
+                    // v0.1.5 the click set an already-true flag and the
+                    // empty state drew nothing new). Placeholder shifts
+                    // right to make room for the caret.
+                    draw_text(rt, "|", self.fmt_btn, &input_inner, brush_text);
+                    let placeholder_rect = RectF {
+                        left: input_inner.left + 9.0,
+                        top: input_inner.top,
+                        right: input_inner.right,
+                        bottom: input_inner.bottom,
+                    };
+                    draw_text(
+                        rt,
+                        "Type a message...",
+                        self.fmt_btn,
+                        &placeholder_rect,
+                        brush_muted,
+                    );
+                } else {
+                    draw_text(
+                        rt,
+                        "Type a message...",
+                        self.fmt_btn,
+                        &input_inner,
+                        brush_muted,
+                    );
+                }
             } else {
                 let display = if input_focused {
                     format!("{input_text}|")

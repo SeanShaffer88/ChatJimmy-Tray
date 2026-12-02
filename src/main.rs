@@ -352,12 +352,17 @@ mod win {
         let pending = {
             let mut g = state_mutex.lock().unwrap();
             if g.sending {
+                // v0.1.6: submit verdicts — the v0.1.5 field session
+                // showed Send clicks silently no-oping on empty input.
+                crate::log::info("submit: ignored (already sending)");
                 None
             } else {
                 let text = g.input.trim().to_string();
                 if text.is_empty() {
+                    crate::log::info("submit: ignored (input empty)");
                     None
                 } else {
+                    crate::log::info(&format!("submit: sending len={}", text.chars().count()));
                     // Preserve draft on failure: keep a copy; on error it
                     // is restored and the optimistic bubble dropped.
                     let draft = g.input.clone();
@@ -731,15 +736,37 @@ mod win {
                     do_hide(state_mutex, hwnd, "collapse button");
                     return 0;
                 }
+                // v0.1.6: every non-collapse click explicitly grabs
+                // keyboard focus BEFORE acting. The v0.1.5 field log
+                // proved mouse delivery works but no WM_KEYDOWN/WM_CHAR
+                // ever arrived, so do not rely on show-time focus
+                // surviving to the click. No state lock is held across
+                // these calls (SetFocus synchronously delivers
+                // WM_SETFOCUS, whose handler locks the state).
+                let (before_fg, before_focus, after_fg, after_focus) = unsafe {
+                    let before_fg = GetForegroundWindow() == hwnd;
+                    let before_focus = GetFocus() == hwnd;
+                    SetForegroundWindow(hwnd);
+                    SetFocus(hwnd);
+                    (
+                        before_fg,
+                        before_focus,
+                        GetForegroundWindow() == hwnd,
+                        GetFocus() == hwnd,
+                    )
+                };
+                {
+                    let mut g = state_mutex.lock().unwrap();
+                    g.input_focused = true;
+                }
+                crate::log::info(&format!(
+                    "click focus grab: before_fg={before_fg} before_focus={before_focus} after_fg={after_fg} after_focus={after_focus}"
+                ));
                 if verdict == "send" {
                     submit_current_input(hwnd, state_mutex);
                     return 0;
                 }
                 if verdict == "input" {
-                    {
-                        let mut g = state_mutex.lock().unwrap();
-                        g.input_focused = true;
-                    }
                     InvalidateRect(hwnd, null_mut(), 0);
                 }
                 0

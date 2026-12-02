@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.6 — 2026-12-01
+
+* **Field diagnosis from the v0.1.5 `run.log`:** the mouse path is fully proven (mousemove delivered, hit tests return `HTCLIENT`, clicks arrive with correct hit verdicts) and show-time activation is proven (`SetForegroundWindow` succeeded, the popup owned foreground and focus, no focus loss during interaction) — but **zero `WM_KEYDOWN`/`WM_CHAR` messages ever arrived** while the popup was being used, so typing could not work. Two feedback failures compounded it: clicking the input box changed nothing visible (the input was already flagged focused and the empty state drew no caret), and clicking Send with an empty input silently did nothing.
+* **Fixed: every popup click now grabs keyboard focus.** Except for the collapse button (which hides), each click first calls `SetForegroundWindow` + `SetFocus`, marks the input focused, and logs the before/after foreground/focus proof (`click focus grab: ...`), so focus is re-established at the moment of interaction instead of relying on show-time focus alone.
+* **Fixed: visible caret in the empty input.** When the input is empty and focused, the paint path now draws a `|` caret with the placeholder shifted right beside it; unfocused still shows the placeholder alone.
+* **Added: submit verdict logging.** `submit_current_input` now logs `submit: ignored (already sending)`, `submit: ignored (input empty)`, or `submit: sending len={n}` (character count only, never content), so a Send click always leaves a trace. All v0.1.5 diagnostic logging is retained to verify this fix in the field.
+
 ## 0.1.5 — 2026-12-01
 
 * **Diagnostic build for the "popup does not respond to interaction" field report on v0.1.4.** v0.1.4's rendering is field-verified (full UI drawn, first paint presented), but clicks and typing did nothing even though the popup held keyboard focus. A static audit of the input path found no defect, so this build instruments it — the next `run.log` will show exactly which input messages arrive and what they do:
