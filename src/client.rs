@@ -97,6 +97,61 @@ pub fn normalize_response_body(raw: &str) -> String {
     }
 }
 
+/// Total attempts for one send (v0.2.2 redundancy): 1 initial try +
+/// 2 retries, only for transient failures — a chat send is a stateless
+/// request, so retrying it cannot duplicate a stored side effect.
+pub const MAX_ATTEMPTS: u32 = 3;
+
+/// Whether an HTTP status is worth retrying: rate limiting and server
+/// errors are transient; other 4xx are the request's own fault and a
+/// retry would fail identically.
+pub fn is_transient_status(code: u16) -> bool {
+    code == 429 || (500..600).contains(&code)
+}
+
+/// Backoff before retry `attempt` (1-based): 400 ms, then 1.2 s, plus
+/// a small deterministic jitter derived from the attempt so repeated
+/// runs do not retry in lockstep. No RNG dependency needed.
+pub fn backoff_delay(attempt: u32) -> Duration {
+    let base = match attempt {
+        0 | 1 => 400,
+        _ => 1200,
+    };
+    Duration::from_millis(base + u64::from(attempt % 3) * 37)
+}
+
+/// One send attempt. The bool flags a transient failure (retryable).
+fn send_once(payload: &ChatRequest<'_>, endpoint: &str) -> Result<String, (String, bool)> {
+    let resp = agent()
+        .post(endpoint)
+        .set("Content-Type", "application/json")
+        .set(
+            "Accept",
+            "application/json, text/event-stream, text/plain;q=0.9",
+        )
+        .send_json(payload)
+        .map_err(|e| {
+            let transient = match &e {
+                ureq::Error::Status(code, _) => is_transient_status(*code),
+                // Transport errors (connect/timeout/DNS hiccup) are
+                // exactly what a retry exists for.
+                ureq::Error::Transport(_) => true,
+            };
+            (format!("Request failed: {e}"), transient)
+        })?;
+
+    let body = resp
+        .into_string()
+        .map_err(|e| (format!("Failed reading response body: {e}"), true))?;
+
+    let reply = normalize_response_body(&body);
+    if reply.is_empty() {
+        // An empty 200 body is a server hiccup, not an answer.
+        return Err(("Empty response returned by chatjimmy.ai.".to_string(), true));
+    }
+    Ok(reply)
+}
+
 pub fn send_chat(
     endpoint: &str,
     model: &str,
@@ -118,25 +173,22 @@ pub fn send_chat(
         attachment: None,
     };
 
-    let resp = agent()
-        .post(endpoint)
-        .set("Content-Type", "application/json")
-        .set(
-            "Accept",
-            "application/json, text/event-stream, text/plain;q=0.9",
-        )
-        .send_json(&payload)
-        .map_err(|e| format!("Request failed: {e}"))?;
-
-    let body = resp
-        .into_string()
-        .map_err(|e| format!("Failed reading response body: {e}"))?;
-
-    let reply = normalize_response_body(&body);
-    if reply.is_empty() {
-        return Err("Empty response returned by chatjimmy.ai.".to_string());
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match send_once(&payload, endpoint) {
+            Ok(reply) => return Ok(reply),
+            Err((msg, transient)) => {
+                if !transient || attempt >= MAX_ATTEMPTS {
+                    return Err(msg);
+                }
+                crate::log::warn(&format!(
+                    "send attempt {attempt}/{MAX_ATTEMPTS} failed transiently; retrying: {msg}"
+                ));
+                std::thread::sleep(backoff_delay(attempt));
+            }
+        }
     }
-    Ok(reply)
 }
 
 #[cfg(test)]
@@ -158,5 +210,23 @@ mod tests {
     #[test]
     fn plain_text_passthrough() {
         assert_eq!(normalize_response_body("  hello  "), "hello");
+    }
+
+    #[test]
+    fn retry_classification() {
+        assert!(is_transient_status(429));
+        assert!(is_transient_status(500));
+        assert!(is_transient_status(503));
+        assert!(!is_transient_status(400));
+        assert!(!is_transient_status(401));
+        assert!(!is_transient_status(404));
+        assert!(!is_transient_status(200));
+    }
+
+    #[test]
+    fn backoff_grows_and_is_bounded() {
+        assert!(backoff_delay(1) >= Duration::from_millis(400));
+        assert!(backoff_delay(2) > backoff_delay(1));
+        assert!(backoff_delay(2) < Duration::from_secs(2));
     }
 }

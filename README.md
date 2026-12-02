@@ -42,6 +42,8 @@ popup_height = 520
 
 When `save_history = true`, the conversation is also kept in `data\history.json`.
 
+Both files are protected against corruption: every save first snapshots the previous valid file to `config.toml.bak` / `history.json.bak`. If the main file is ever corrupt or missing, the backup is restored automatically. If no valid backup exists, the corrupt file is moved to `config.toml.bad` / `history.json.bad` (never silently overwritten) and defaults are used. A config that is only missing some fields keeps the fields it has — the rest fill in from defaults. Sends to chatjimmy.ai retry up to 3 times with backoff on transient failures (timeouts, 429, 5xx); other errors fail at once.
+
 ## CLI
 
 ```

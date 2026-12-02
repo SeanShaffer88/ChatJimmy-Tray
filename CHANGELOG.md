@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.2] - 2026-12-02
+
+Redundancy pass, matched to a local tray app — no cloud, no new dependencies.
+
+* **Corrupt config/history no longer lose data.** Every save snapshots the previous *valid* file to `config.toml.bak` / `history.json.bak`. On load, a corrupt or missing main file is recovered from the backup; with no valid backup, the corrupt bytes are quarantined to `.bad` instead of being silently overwritten, and a warning is logged.
+* **Partial configs keep their settings.** `AppConfig` now defaults field-by-field: a config missing one field fills it from defaults instead of failing the whole parse and resetting everything.
+* **Atomic writes harden on Windows.** The rename step retries briefly when the target is momentarily locked (antivirus, second instance), and temp files left by a crashed run are swept on load.
+* **Transient send failures retry.** `send_chat` makes up to 3 attempts with backoff (400 ms, then 1.2 s + jitter) on transport errors, HTTP 429/5xx, and empty 200 bodies. Other HTTP errors fail immediately. Each retry is logged (lengths/metadata only, as always).
+
+Test the fallbacks: corrupt `data\config.toml` while a `.bak` exists → the backup settings come back; corrupt both → `config.toml.bad` holds the bad bytes and defaults load; stop the network mid-send → the send retries before failing.
+
 ## [0.2.1] - 2026-12-01
 
 * **Setup packager switched from NSIS to CrimsonInstall.** `scripts/build-release.ps1` now packs `ChatJimmyTray-v<Version>-x64-Setup.exe` with CrimsonInstall (`packaging/installer.toml`) instead of `makensis`: the project's VERSIONINFO and `assets/icon.ico` are stamped into the installer, the payload bundle is appended, and the script inspect-verifies the stamped identity (program name, version, publisher) before writing `SHA256SUMS.txt`. The installer offers the same startup options as before (start with Windows / run in tray / start minimized, all off by default). Release shape is unchanged: Setup.exe + Portable.zip + SHA256SUMS.txt. `installer/ChatJimmyTray-Setup.nsi` is kept in the tree, superseded, for reference. Proof pack + inspect output from the v0.2.0 portable payload lives in `packaging/proof/`. No application code changes.
