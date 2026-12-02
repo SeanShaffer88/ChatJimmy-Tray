@@ -498,6 +498,10 @@ mod win {
         pressed_send: bool,
         /// v0.1.7: caret blink phase (TIMER_CARET toggles while focused).
         caret_on: bool,
+        /// v0.1.9: message count at the last WM_PAINT that logged it;
+        /// the paint arm logs `paint: drawing {n} message(s)` once per
+        /// change so a field log proves bubbles are being painted.
+        last_painted_count: usize,
         renderer: Option<Renderer>,
         tray: Option<TrayIcon>,
         taskbar_created_msg: u32,
@@ -526,6 +530,7 @@ mod win {
                 hover: renderer::HOVER_NONE,
                 pressed_send: false,
                 caret_on: true,
+                last_painted_count: 0,
                 renderer: None,
                 tray: None,
                 taskbar_created_msg: 0,
@@ -1202,6 +1207,13 @@ mod win {
                     pressed_send: g.pressed_send,
                     caret_on: g.caret_on,
                 };
+                // v0.1.9: one log line per message-count change, so a
+                // field log proves bubbles are actually being painted
+                // (the v0.1.8 blank-window bug painted zero, silently).
+                if g.messages.len() != g.last_painted_count {
+                    crate::log::info(&format!("paint: drawing {} message(s)", g.messages.len()));
+                    g.last_painted_count = g.messages.len();
+                }
                 if let Some(r) = &mut g.renderer {
                     r.paint(
                         hwnd,
@@ -1289,7 +1301,25 @@ mod win {
                 let delta = (((wparam >> 16) as u16) as i16) as f32 / (WHEEL_DELTA as f32);
                 {
                     let mut g = state_mutex.lock().unwrap();
-                    g.scroll_offset = (g.scroll_offset - delta * 36.0).clamp(0.0, 1e6);
+                    // v0.1.9: from the scroll-to-bottom sentinel (1e6)
+                    // any wheel step stayed >= 1e5 and paint stayed
+                    // bottom-anchored, so wheel scrolling after a send
+                    // was dead. Convert the sentinel to the effective
+                    // scroll (the overflow amount) first, then apply
+                    // the delta clamped to that same maximum.
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    let boxes = compute_hitboxes(
+                        (rc.right - rc.left).max(1) as f32,
+                        (rc.bottom - rc.top).max(1) as f32,
+                    );
+                    let total = renderer::estimate_content_height(&g.messages);
+                    let view_h = boxes.chat_area.bottom - boxes.chat_area.top - 12.0;
+                    let max_scroll = (total - view_h).max(0.0);
+                    if g.scroll_offset >= 1e5 {
+                        g.scroll_offset = max_scroll;
+                    }
+                    g.scroll_offset = (g.scroll_offset - delta * 36.0).clamp(0.0, max_scroll);
                 }
                 InvalidateRect(hwnd, null_mut(), 0);
                 0
@@ -1467,6 +1497,18 @@ mod win {
                     };
                     if !pending.is_empty() && IsWindowVisible(hwnd) != 0 {
                         for entry in pending {
+                            // v0.1.9: pure modifiers never synthesize.
+                            // The hook reports e.g. left Shift as
+                            // vk=0xA0 while WM_KEYDOWN reports 0x10, so
+                            // the delivered check missed and Shift
+                            // "synthesized" to `no char` log noise.
+                            // Modifiers have no standalone effect in
+                            // the normal key path; combos still work
+                            // because synthesizing the real key reads
+                            // live keyboard state.
+                            if matches!(entry.vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5) {
+                                continue;
+                            }
                             let delivered =
                                 recent.iter().any(|(k, t)| *k == entry.vk && *t >= entry.at);
                             if !delivered {

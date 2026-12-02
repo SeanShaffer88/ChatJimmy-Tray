@@ -201,6 +201,19 @@ pub struct UiFeedback {
     pub caret_on: bool,
 }
 
+/// Estimated total height (px) of the rendered chat history: each
+/// message costs its bubble height plus the 10 px gap. Pure — used by
+/// `paint` for the scroll-to-bottom sentinel and by the WM_MOUSEWHEEL
+/// handler to convert the sentinel into an effective scroll offset.
+pub fn estimate_content_height(messages: &[ChatMessage]) -> f32 {
+    let mut total = 0.0f32;
+    for msg in messages {
+        let lines = ((msg.content.len() as f32) / 36.0).ceil().max(1.0);
+        total += (lines * 20.0 + 18.0).clamp(38.0, 260.0) + 10.0;
+    }
+    total
+}
+
 pub fn compute_hitboxes(width: f32, height: f32) -> UiHitBoxes {
     let pad = 12.0;
     let header_h = 40.0;
@@ -455,19 +468,22 @@ impl Renderer {
             );
 
             // Chat history (manual clip: skip bubbles fully outside)
-            let mut y = boxes.chat_area.top + 6.0 - scroll_offset;
-            // If scrolled to the very bottom sentinel, anchor last items:
-            // total height estimate
+            //
+            // v0.1.9: the scroll-to-bottom sentinel (>= 1e5) anchors to
+            // the bottom ONLY when the content overflows the view.
+            // Before, `y` started at `top + 6 - 1e6` and was only
+            // re-anchored on overflow, so any conversation that fit the
+            // view painted every bubble ~1e6 px above the clip test and
+            // the chat area looked blank from the first send onward.
+            let mut y = boxes.chat_area.top + 6.0;
             if scroll_offset >= 1e5 {
-                let mut total = 0.0f32;
-                for msg in messages {
-                    let lines = ((msg.content.len() as f32) / 36.0).ceil().max(1.0);
-                    total += (lines * 20.0 + 18.0).clamp(38.0, 260.0) + 10.0;
-                }
+                let total = estimate_content_height(messages);
                 let view_h = boxes.chat_area.bottom - boxes.chat_area.top - 12.0;
                 if total > view_h {
                     y = boxes.chat_area.bottom - 6.0 - total;
                 }
+            } else {
+                y -= scroll_offset;
             }
             for msg in messages {
                 let is_user = msg.role == "user";
@@ -818,4 +834,27 @@ unsafe fn draw_text(
         u32,
     ) = slot(rt, 27);
     f(rt, wide.as_ptr(), wide.len() as u32, fmt, rect, brush, 0, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(content: &str) -> ChatMessage {
+        ChatMessage {
+            role: "user".to_string(),
+            content: content.to_string(),
+        }
+    }
+
+    #[test]
+    fn estimate_content_height_empty_is_zero() {
+        assert_eq!(estimate_content_height(&[]), 0.0);
+    }
+
+    #[test]
+    fn estimate_content_height_one_short_message_is_48() {
+        // One line: (1 * 20 + 18).clamp(38, 260) = 38, plus 10 gap.
+        assert_eq!(estimate_content_height(&[msg("Hello")]), 48.0);
+    }
 }
