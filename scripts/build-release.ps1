@@ -37,20 +37,48 @@ $setupPath = Join-Path $distDir "ChatJimmyTray-v$version-x64-Setup.exe"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path $exePath -DestinationPath $zipPath
 
-# Per-user NSIS installer (uninstaller preserves the data\ folder).
-$makensis = Get-Command makensis -ErrorAction SilentlyContinue
-if (-not $makensis) {
-    $nsisDefault = Join-Path ${env:ProgramFiles(x86)} "NSIS\makensis.exe"
-    if (Test-Path $nsisDefault) {
-        $makensis = Get-Item $nsisDefault
-    } else {
-        throw "makensis.exe not found. Install NSIS (https://nsis.sourceforge.io) and re-run."
-    }
+# Per-user installer packed with CrimsonInstall (packaging\installer.toml).
+# The CrimsonInstall exe is both the pack tool and the stub: `pack`
+# stamps this project's VERSIONINFO + icon into a copy of the stub and
+# appends the payload bundle. Locate it via $env:CRIMSONINSTALL_EXE or
+# the sibling crimsoninstall checkout's staged dist asset.
+$crimson = $env:CRIMSONINSTALL_EXE
+if (-not $crimson) {
+    $candidate = Get-ChildItem (Join-Path $rootDir "..\crimsoninstall\dist\CrimsonInstall-v*-x64-Setup.exe") -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($candidate) { $crimson = $candidate.FullName }
 }
-$nsiPath = Join-Path $rootDir "installer\ChatJimmyTray-Setup.nsi"
-$iconPath = Join-Path $rootDir "assets\icon.ico"
-& $makensis.Source "/DEXE_SRC=$exePath" "/DOUT_FILE=$setupPath" "/DICON_SRC=$iconPath" "/DVERSION=$version" $nsiPath
-if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+if (-not $crimson -or -not (Test-Path $crimson)) {
+    throw "CrimsonInstall exe not found. Set CRIMSONINSTALL_EXE to a CrimsonInstall-v*-x64-Setup.exe (the pack tool / stub)."
+}
+
+# Stage the payload exactly as the Portable zip ships it: the exe only.
+$payloadDir = Join-Path $distDir "payload"
+if (Test-Path $payloadDir) { Remove-Item $payloadDir -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
+Copy-Item $exePath (Join-Path $payloadDir "chatjimmy-tray.exe")
+
+$manifestPath = Join-Path $rootDir "packaging\installer.toml"
+# --version from Cargo.toml wins over the manifest, keeping Cargo.toml
+# the single version source.
+$packJson = & $crimson pack --manifest $manifestPath --payload $payloadDir --stub $crimson --out $setupPath --version $version --json
+if ($LASTEXITCODE -ne 0) { throw "CrimsonInstall pack failed with exit code $LASTEXITCODE" }
+$pack = $packJson | ConvertFrom-Json
+if (-not $pack.stamped.version -or -not $pack.stamped.icon) {
+    throw "CrimsonInstall pack did not stamp version info and icon (stamped: $($pack.stamped | ConvertTo-Json -Compress))"
+}
+
+# Verify the packed installer's stamped identity against this project.
+$inspect = (& $crimson inspect $setupPath --json) | ConvertFrom-Json
+if (-not $inspect.bundle -or -not $inspect.crc_ok) {
+    throw "Packed installer failed inspect (bundle: $($inspect.bundle), crc_ok: $($inspect.crc_ok))"
+}
+if ($inspect.program_name -ne "ChatJimmy Tray" -or $inspect.version -ne $version -or
+    $inspect.version_info.ProductName -ne "ChatJimmy Tray" -or
+    $inspect.version_info.FileVersion -ne $version -or
+    $inspect.version_info.CompanyName -ne "Sean Shaffer") {
+    throw "Packed installer identity mismatch: $($inspect | ConvertTo-Json -Compress)"
+}
+Remove-Item $payloadDir -Recurse -Force
 
 $setupHash = (Get-FileHash -Algorithm SHA256 $setupPath).Hash.ToLowerInvariant()
 $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
