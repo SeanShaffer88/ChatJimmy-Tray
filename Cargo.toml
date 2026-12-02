@@ -1,6 +1,6 @@
 [package]
 name = "chatjimmy-tray"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "Minimalist charcoal-and-crimson Windows tray client for chatjimmy.ai"
 

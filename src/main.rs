@@ -88,7 +88,7 @@ mod win {
     use renderer::{compute_hitboxes, Renderer};
     use std::path::{Path, PathBuf};
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use tray::{
         is_tray_click_toggle, is_tray_right_click, TrayIcon, CMD_TRAY_CLEAR, CMD_TRAY_CONFIG,
@@ -115,18 +115,19 @@ mod win {
         GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+        GetFocus, GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
-        GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadIconW, PostMessageW,
-        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
-        CW_USEDEFAULT, GWLP_USERDATA, HTCAPTION, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SW_HIDE,
-        SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
-        WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SIZE,
-        WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetForegroundWindow, GetMessageW, GetWindowLongPtrW, IsWindowVisible, KillTimer, LoadIconW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        TranslateMessage, CREATESTRUCTW, CW_USEDEFAULT, GWLP_USERDATA, HTCAPTION, HWND_TOPMOST,
+        MA_ACTIVATE, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE,
+        WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS,
+        WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     pub const WM_CHAT_REPLY: u32 = 0x0400 + 101;
@@ -135,6 +136,9 @@ mod win {
     /// winres embeds the app icon (assets/icon.ico) as resource id 1.
     const IDI_APP: u16 = 1;
     static FIRST_TRAY_CALLBACK: AtomicBool = AtomicBool::new(false);
+    // v0.1.5 input-path diagnostics (bounded so they cannot flood):
+    static NCHITTEST_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+    static FIRST_WINDOW_MOUSEMOVE: AtomicBool = AtomicBool::new(false);
     static INSIDE_EXCEPTION_FILTER: AtomicBool = AtomicBool::new(false);
     static RENDERER_FATAL_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -274,12 +278,21 @@ mod win {
         crate::log::info(&format!("popup shown (reason: {reason})"));
         unsafe { KillTimer(hwnd, TIMER_HIDE_DEBOUNCE) };
         position_above_tray(hwnd, width, height);
-        unsafe {
+        // v0.1.5 diagnostic: prove activation actually landed — log the
+        // BOOL results and whether this window owns foreground/focus.
+        let (fg_ok, focus_ret, is_fg, is_focus) = unsafe {
             ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
-            SetFocus(hwnd);
+            let fg_ok = SetForegroundWindow(hwnd);
+            let focus_ret = SetFocus(hwnd);
+            let is_fg = GetForegroundWindow() == hwnd;
+            let is_focus = GetFocus() == hwnd;
             InvalidateRect(hwnd, null_mut(), 0);
-        }
+            (fg_ok, focus_ret, is_fg, is_focus)
+        };
+        crate::log::info(&format!(
+            "show activation: SetForegroundWindow={fg_ok} SetFocus_prev_null={} foreground_is_us={is_fg} focus_is_us={is_focus}",
+            focus_ret.is_null()
+        ));
     }
 
     /// Win32-only popup hide. Callers must NOT hold the state lock.
@@ -610,10 +623,33 @@ mod win {
                     && cx <= boxes.collapse_btn.right
                     && cy >= boxes.collapse_btn.top
                     && cy <= boxes.collapse_btn.bottom;
-                if (0.0..40.0).contains(&cy) && !in_collapse {
-                    return HTCAPTION as LRESULT;
+                let result = if (0.0..40.0).contains(&cy) && !in_collapse {
+                    HTCAPTION as LRESULT
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                };
+                // v0.1.5 diagnostic: log the returned hit-test value for
+                // the first 20 invocations only (bounded — hit tests fire
+                // constantly). Shows whether clicks are being classified
+                // HTCAPTION / HTTRANSPARENT instead of HTCLIENT.
+                if NCHITTEST_LOG_COUNT.fetch_add(1, Ordering::SeqCst) < 20 {
+                    crate::log::info(&format!("nchittest: client=({cx:.0},{cy:.0}) -> {result}"));
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                result
+            }
+            WM_MOUSEACTIVATE => {
+                // v0.1.5: a click explicitly activates the popup (guards
+                // against any path where the first click only focuses
+                // without activating, eating the interaction).
+                MA_ACTIVATE as LRESULT
+            }
+            WM_MOUSEMOVE => {
+                // v0.1.5 diagnostic: log only the first window mousemove
+                // to prove mouse messages reach this window at all.
+                if !FIRST_WINDOW_MOUSEMOVE.swap(true, Ordering::SeqCst) {
+                    crate::log::info("first window WM_MOUSEMOVE received (mouse delivery proven)");
+                }
+                0
             }
             WM_SIZE => {
                 let w = (lparam as u32) & 0xFFFF;
@@ -670,31 +706,36 @@ mod win {
                 let y = (((lparam as u32) >> 16) & 0xFFFF) as i16 as f32;
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
-                let boxes = compute_hitboxes(
-                    (rc.right - rc.left).max(1) as f32,
-                    (rc.bottom - rc.top).max(1) as f32,
-                );
-                if x >= boxes.collapse_btn.left
-                    && x <= boxes.collapse_btn.right
-                    && y >= boxes.collapse_btn.top
-                    && y <= boxes.collapse_btn.bottom
-                {
+                let client_w = (rc.right - rc.left).max(1);
+                let client_h = (rc.bottom - rc.top).max(1);
+                let boxes = compute_hitboxes(client_w as f32, client_h as f32);
+                let hit = |r: &renderer::RectF| {
+                    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+                };
+                // v0.1.5 diagnostic: log every click + verdict BEFORE
+                // acting, so the field log shows whether clicks arrive
+                // and what they hit. Coords + verdict only, no content.
+                let verdict = if hit(&boxes.collapse_btn) {
+                    "collapse"
+                } else if hit(&boxes.send_btn) {
+                    "send"
+                } else if hit(&boxes.input_box) {
+                    "input"
+                } else {
+                    "no hitbox"
+                };
+                crate::log::info(&format!(
+                    "click: ({x:.0},{y:.0}) client={client_w}x{client_h} -> {verdict}"
+                ));
+                if verdict == "collapse" {
                     do_hide(state_mutex, hwnd, "collapse button");
                     return 0;
                 }
-                if x >= boxes.send_btn.left
-                    && x <= boxes.send_btn.right
-                    && y >= boxes.send_btn.top
-                    && y <= boxes.send_btn.bottom
-                {
+                if verdict == "send" {
                     submit_current_input(hwnd, state_mutex);
                     return 0;
                 }
-                if x >= boxes.input_box.left
-                    && x <= boxes.input_box.right
-                    && y >= boxes.input_box.top
-                    && y <= boxes.input_box.bottom
-                {
+                if verdict == "input" {
                     {
                         let mut g = state_mutex.lock().unwrap();
                         g.input_focused = true;
@@ -714,6 +755,8 @@ mod win {
             }
             WM_KEYDOWN => {
                 let vk = wparam as u32;
+                // v0.1.5 diagnostic: every keydown, vk code only.
+                crate::log::info(&format!("keydown vk=0x{vk:02X}"));
                 let ctrl = (GetKeyState(VK_CONTROL as i32) as u16) & 0x8000 != 0;
                 let shift = (GetKeyState(VK_SHIFT as i32) as u16) & 0x8000 != 0;
                 if vk == VK_ESCAPE as u32 {
@@ -748,16 +791,24 @@ mod win {
             }
             WM_CHAR => {
                 let ch_u32 = wparam as u32;
+                // v0.1.5 diagnostic: log the CODEPOINT only (accepted or
+                // rejected). The composed input string is never logged —
+                // chat content stays out of run.log.
                 // Return arrives as WM_CHAR 13 too; Enter is handled in
                 // WM_KEYDOWN, so skip CR/LF here to avoid double-send.
                 if ch_u32 >= 0x20 && ch_u32 != 0x7F {
                     if let Some(ch) = char::from_u32(ch_u32) {
+                        crate::log::info(&format!("char accepted: 0x{ch_u32:04X} '{ch}'"));
                         {
                             let mut g = state_mutex.lock().unwrap();
                             g.input.push(ch);
                         }
                         InvalidateRect(hwnd, null_mut(), 0);
+                    } else {
+                        crate::log::info(&format!("char rejected: 0x{ch_u32:04X} (invalid)"));
                     }
+                } else {
+                    crate::log::info(&format!("char rejected: 0x{ch_u32:04X} (control)"));
                 }
                 0
             }

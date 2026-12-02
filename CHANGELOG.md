@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.5 — 2026-12-01
+
+* **Diagnostic build for the "popup does not respond to interaction" field report on v0.1.4.** v0.1.4's rendering is field-verified (full UI drawn, first paint presented), but clicks and typing did nothing even though the popup held keyboard focus. A static audit of the input path found no defect, so this build instruments it — the next `run.log` will show exactly which input messages arrive and what they do:
+  * Every popup click is logged with its coordinates, the client size, and the hit verdict (`collapse` / `send` / `input` / `no hitbox`), logged before acting.
+  * Every key press is logged: `WM_KEYDOWN` by virtual-key code, and `WM_CHAR` by codepoint only (accepted and rejected) — the composed input text is never logged, per the standing no-chat-content-in-log rule.
+  * `WM_NCHITTEST` return values are logged for the first 20 invocations (bounded), showing whether points are classified `HTCLIENT` or unexpectedly `HTCAPTION`/`HTTRANSPARENT`.
+  * Each popup show logs the `SetForegroundWindow`/`SetFocus` results and whether the window actually owns the foreground and the focus afterwards.
+  * The first `WM_MOUSEMOVE` delivered to the popup window itself is logged once, proving mouse delivery to the window (separate from tray callbacks).
+* **Changed: clicks explicitly activate the popup.** A new `WM_MOUSEACTIVATE` handler returns `MA_ACTIVATE`, so a mouse click activates the window instead of relying on the show path alone.
+
 ## 0.1.4 — 2026-12-01
 
 * **Fixed: crash at first frame (field report on v0.1.3).** The `ID2D1RenderTarget` vtable map was re-counted directly from the SDK header (`d2d1.h`, `ID2D1RenderTargetVtbl`): both earlier maps missed `PushAxisAlignedClip` (45) and `PopAxisAlignedClip` (46) between `RestoreDrawingState` and `Clear`, shifting everything after them by one. Corrected slots: DrawText 28 → 27, Clear 46 → 47, BeginDraw 47 → 48, EndDraw 48 → 49. (v0.1.1 was black because its EndDraw slot was really Clear; v0.1.3 crashed because its DrawText slot was really DrawTextLayout.) The full verified map is now written out in the `src/renderer.rs` header comment.
