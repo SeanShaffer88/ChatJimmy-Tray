@@ -1,5 +1,28 @@
 $ErrorActionPreference = "Stop"
 
+# Run the CrimsonInstall tool with stdout/stderr redirected to files
+# and a real exit code (same fix as ytTrayDL's build-setup.ps1): the
+# old `& $crimson ... --json | ConvertFrom-Json` pipe closed early in
+# CI and failed the pack step even though the pack itself succeeded.
+function Invoke-CrimsonJson([string[]]$Arguments) {
+    $tag = [guid]::NewGuid().ToString('N')
+    $stdoutPath = Join-Path ([IO.Path]::GetTempPath()) "crimson-$tag.out"
+    $stderrPath = Join-Path ([IO.Path]::GetTempPath()) "crimson-$tag.err"
+    try {
+        $argLine = ($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+        $proc = Start-Process -FilePath $crimson -ArgumentList $argLine -Wait -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        $raw = Get-Content -LiteralPath $stdoutPath -Raw
+        if ($proc.ExitCode -ne 0) {
+            $errText = Get-Content -LiteralPath $stderrPath -Raw
+            throw "CrimsonInstall $($Arguments[0]) failed (exit $($proc.ExitCode)): $errText $raw"
+        }
+        if (-not $raw) { throw "CrimsonInstall $($Arguments[0]) produced no output" }
+        return ($raw | ConvertFrom-Json)
+    } finally {
+        Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $rootDir = Join-Path $PSScriptRoot ".."
 
 # Version comes from Cargo.toml ([package] version) — never hardcoded
@@ -60,15 +83,13 @@ Copy-Item $exePath (Join-Path $payloadDir "chatjimmy-tray.exe")
 $manifestPath = Join-Path $rootDir "packaging\installer.toml"
 # --version from Cargo.toml wins over the manifest, keeping Cargo.toml
 # the single version source.
-$packJson = & $crimson pack --manifest $manifestPath --payload $payloadDir --stub $crimson --out $setupPath --version $version --json
-if ($LASTEXITCODE -ne 0) { throw "CrimsonInstall pack failed with exit code $LASTEXITCODE" }
-$pack = $packJson | ConvertFrom-Json
-if (-not $pack.stamped.version -or -not $pack.stamped.icon) {
+$pack = Invoke-CrimsonJson @('pack', '--manifest', $manifestPath, '--payload', $payloadDir, '--stub', $crimson, '--out', $setupPath, '--version', $version, '--json')
+if (-not $pack.ok -or -not $pack.stamped.version -or -not $pack.stamped.icon) {
     throw "CrimsonInstall pack did not stamp version info and icon (stamped: $($pack.stamped | ConvertTo-Json -Compress))"
 }
 
 # Verify the packed installer's stamped identity against this project.
-$inspect = (& $crimson inspect $setupPath --json) | ConvertFrom-Json
+$inspect = Invoke-CrimsonJson @('inspect', $setupPath, '--json')
 if (-not $inspect.bundle -or -not $inspect.crc_ok) {
     throw "Packed installer failed inspect (bundle: $($inspect.bundle), crc_ok: $($inspect.crc_ok))"
 }
