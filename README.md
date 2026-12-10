@@ -1,3 +1,14 @@
+# ChatJimmy Tray
+
+Open ChatJimmy from the Windows 11 tray without keeping a browser tab in view.
+
+Download the installer or portable ZIP. This independent client connects to ChatJimmy; it does not run the service offline.
+
+[Downloads](https://github.com/SeanShaffer88/ChatJimmy-Tray/releases)
+
+<details>
+<summary>Full guide and reference</summary>
+
 ## TL;DR
 
 Minimalist charcoal-and-crimson Windows 11 x64 system-tray popup client for https://chatjimmy.ai/ , built in 100% custom Rust with `windows-sys` (Win32 + hand-rolled Direct2D/DirectWrite COM vtables) and static CRT linking (`+crt-static`). Click the `J` tray icon, type, press Enter. Portable-first, zero telemetry, zero web runtimes.
@@ -76,3 +87,5 @@ The app keeps a session log at **`data\run.log`** next to the executable (the tr
 * Single instance via the named mutex `Global\ChatJimmyTray_SingleInstance_v1`.
 * No telemetry, no external runtime DLLs — only Windows system DLLs.
 * License: MIT (see `LICENSE`).
+
+</details>
