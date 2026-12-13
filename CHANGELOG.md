@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Setup is now built with CrimsonInstall 0.16.1.
+
 - **Releases are tag-only now.** Pushing a version tag runs the
   release workflow: it checks the tag against the Cargo.toml
   version, downloads the pinned CrimsonInstall packager, runs
