@@ -27,10 +27,10 @@ jobs:
         run: |
           $dir = Join-Path $env:RUNNER_TEMP "crimsoninstall"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $exe = Join-Path $dir "CrimsonInstall-v0.7.1-x64-Setup.exe"
-          Invoke-WebRequest -Uri "https://github.com/SeanShaffer88/CrimsonInstall/releases/download/v0.7.1/CrimsonInstall-v0.7.1-x64-Setup.exe" -OutFile $exe
+          $exe = Join-Path $dir "CrimsonInstall-v0.17.0-x64-Setup.exe"
+          Invoke-WebRequest -Uri "https://github.com/SeanShaffer88/CrimsonInstall/releases/download/v0.17.0/CrimsonInstall-v0.17.0-x64-Setup.exe" -OutFile $exe
           $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
-          if ($hash -ne "65447b55ee85c68d9d1434c7f5619b5049abce296b16745693bea05ed0f81d2a") { throw "CrimsonInstall packager SHA256 mismatch: $hash" }
+          if ($hash -ne "93bb9c7530b07c6a3463f224e442a752049a630812f0f2c96d2397a9f38cb3f1") { throw "CrimsonInstall packager SHA256 mismatch: $hash" }
           "CRIMSONINSTALL_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build and package (scripts/build-release.ps1)
         shell: pwsh
