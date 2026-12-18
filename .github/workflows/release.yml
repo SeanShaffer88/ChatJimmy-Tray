@@ -22,6 +22,19 @@ jobs:
           $cargoToml = Get-Content Cargo.toml -Raw
           if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Could not read the package version from Cargo.toml" }
           if ("v$($Matches[1])" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $($Matches[1])" }
+      - name: Validate and extract the release changelog
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ref = $env:GITHUB_REF_NAME
+          if ($ref -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Use a numeric release tag vX.Y.Z.' }
+          $checker = Join-Path $env:RUNNER_TEMP 'release_changelog.py'
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/SeanShaffer88/aitools/16b48394445ab9a57da8a25197fe002f05164c76/workflow_tools/release_changelog/release_changelog.py' -OutFile $checker
+          if ((Get-FileHash -LiteralPath $checker).Hash -ne 'dff8cb41c91f8d029023e3dd102b0f46f6a1ae1d2e45e8d1c55f531a556a5a03') { throw 'Changelog checker hash mismatch' }
+          python $checker ($ref.Substring(1)) --file CHANGELOG.md --extract release-notes.md
+
+
       - name: Download the CrimsonInstall packager (pinned)
         shell: pwsh
         run: |
@@ -35,22 +48,6 @@ jobs:
       - name: Build and package (scripts/build-release.ps1)
         shell: pwsh
         run: scripts/build-release.ps1
-      - name: Extract release notes (this version's CHANGELOG section only)
-        shell: pwsh
-        run: |
-          $version = "${{ github.ref_name }}".Substring(1)
-          $capture = $false
-          $notes = New-Object System.Collections.Generic.List[string]
-          foreach ($line in Get-Content CHANGELOG.md) {
-            if ($line -match "^## \[") {
-              if ($capture) { break }
-              if ($line -match "^## \[$([regex]::Escape($version))\]") { $capture = $true }
-              continue
-            }
-            if ($capture) { $notes.Add($line) }
-          }
-          if (-not $capture -or $notes.Count -eq 0) { throw "No CHANGELOG section found for version $version" }
-          ($notes -join "`n").Trim() | Set-Content -Path release-notes.md -NoNewline
       - name: Create GitHub release with staged assets
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
