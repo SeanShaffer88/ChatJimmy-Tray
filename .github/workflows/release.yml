@@ -31,7 +31,7 @@ jobs:
           if ($ref -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Use a numeric release tag vX.Y.Z.' }
           $checker = Join-Path $env:RUNNER_TEMP 'release_changelog.py'
           Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/SeanShaffer88/aitools/b77183b4e9245ca075ab6d414a9b3558766f068a/workflow_tools/release_changelog/release_changelog.py' -OutFile $checker
-          if ((Get-FileHash -LiteralPath $checker).Hash -ne 'deda8be1a9e438704ad55fad27a563007dcfeeb0dd2781a1b0db9c6ebdde8459') { throw 'Changelog checker hash mismatch' }
+          if ((Get-FileHash -LiteralPath $checker).Hash -ne 'b66ffa2d8ac095dbdaff79ccaa6da4168d5434b87f4841ab5842fdf25e8013b3') { throw 'Changelog checker hash mismatch' }
           python $checker ($ref.Substring(1)) --file CHANGELOG.md --extract release-notes.md
 
 
